@@ -17,7 +17,7 @@ This XIP splits a large trade into sub-settlements. Each sub-settlement has its 
 
 A single large settlement has four problems:
 
-1. **Invalidation scope.** One proof backs a whole unsplit settlement. With one proof per leg, an invalidation names the leg it hits. A revoked recorded leg still blocks finalization of the whole trade until it is recovered (C7, L7).
+1. **Invalidation scope.** One proof backs a whole unsplit settlement. With one proof per leg, an invalidation names the leg it hits. A revoked recorded leg still blocks finalization of the whole trade, which can then only be abandoned (C7, L7).
 
 2. **Privacy reduction.** Large on-chain transfers are conspicuous. Smaller transfers are less so, but this XIP's registry links them publicly (see Information leakage from split count). The privacy gain is limited to the transfer layer.
 
@@ -400,7 +400,7 @@ interface ISettlementRegistry {
     error TradeNotFlaggable(bytes32 tradeId);
     error ReportingThresholdMismatch(uint256 expected, uint256 actual);
     error PatternProofPredatesLastLeg(bytes32 proofHash, uint256 proofTimestamp, uint256 lastSettledAt);
-    error PatternWindowExcludesTrade(bytes32 proofHash, uint256 windowStart, uint256 tradeCreatedAt);
+    error PatternWindowTooShort(bytes32 proofHash, uint256 timeWindow, uint256 requiredWindow);
     error PatternTxSetMismatch(bytes32 expected, bytes32 actual);
     error PlanProofStale(bytes32 proofHash, uint256 proofTimestamp);
     // Changed: DuplicateSubSettlementProof(tradeId, proofHash) names the trade that already holds the proof.
@@ -417,7 +417,6 @@ interface ISettlementRegistry {
         bytes calldata planPublicInputs
     ) external returns (bytes32 tradeId);
     function abandonTrade(bytes32 tradeId, bytes32 patternProofHash, bytes calldata patternPublicInputs) external;
-    function replaceRevokedLeg(bytes32 tradeId, uint8 index, bytes32 proofHash) external; // L7 option (a)
     function flagUnresolvedTrade(bytes32 tradeId) external;
 
     function computeTradeId(address subject, bytes32 tradeRef) external pure returns (bytes32 tradeId);
@@ -446,12 +445,12 @@ v2 (leg chain) additions and replacements:
     function isAggregateReportable(bytes32 tradeId) external view returns (bool reportable);
 ```
 
-Oracle additions (`ERC8262Oracle` and `IERC8262Oracle`):
+Oracle additions (`ERC8262Oracle` only; `IERC8262Oracle` is unchanged):
 
 ```solidity
-event JurisdictionReportingThresholdSet(uint8 indexed jurisdictionId, uint256 previous, uint256 threshold);
-function setJurisdictionReportingThreshold(uint8 jurisdictionId, uint256 threshold) external; // REGISTRAR_ROLE
-function jurisdictionReportingThreshold(uint8 jurisdictionId) external view returns (uint256 threshold);
+event JurisdictionReportingThresholdSet(uint8 indexed jurisdictionId, bytes32 threshold);
+function registerReportingThreshold(uint8 jurisdictionId, bytes32 threshold) external; // REGISTRAR_ROLE; replaces registerReportingThreshold(bytes32)
+function jurisdictionReportingThreshold(uint8 jurisdictionId) external view returns (bytes32 threshold);
 ```
 
 #### Constants and storage (shipped)
@@ -572,8 +571,8 @@ The Oracle accepts only `result = true` PATTERN proofs (`ProofResultNegative`), 
 
 #### Reporting threshold (Oracle)
 
-- **O1.** The Oracle MUST hold one reporting threshold per jurisdiction, read with `jurisdictionReportingThreshold(jurisdictionId)` and written with `setJurisdictionReportingThreshold(jurisdictionId, threshold)` under `REGISTRAR_ROLE`. In timelocked deployments (`script/Deploy.s.sol` with `USE_TIMELOCK`) that role is exercised through `src/Timelock.sol`. Each write MUST emit `JurisdictionReportingThresholdSet`. Zero means the jurisdiction is unsupported for splitting.
-- **O2.** A non-zero threshold MUST already be in the Oracle's registered reporting-threshold set (`isValidReportingThreshold(bytes32(threshold))`); the setter MUST revert otherwise. PATTERN proofs at that value then pass the Oracle's own validation.
+- **O1.** The Oracle MUST hold one reporting threshold per jurisdiction, read with `jurisdictionReportingThreshold(jurisdictionId)` and written with `registerReportingThreshold(jurisdictionId, threshold)` under `REGISTRAR_ROLE`. Each write MUST emit `JurisdictionReportingThresholdSet`. In timelocked deployments (`script/Deploy.s.sol` with `USE_TIMELOCK`) the write takes the Timelock's 24-hour default tier, because raising a jurisdiction's threshold weakens anti-structuring for its new trades; `revokeReportingThreshold` stays in the 6-hour tier.
+- **O2.** The write MUST add the value to the Oracle's registered reporting-threshold set if it is absent (`ReportingThresholdRegistered`), so jurisdictions can share a value and PATTERN proofs at it pass the Oracle's own validation.
 - **O3.** The threshold is in the unit of the deployed pattern circuit's amounts: whole units of the jurisdiction's reporting currency under v1 (it MUST NOT exceed the v1 circuit's `MAX_REPORTING_THRESHOLD = 204962515653461695`), 18-decimal base units of the reporting currency under v2. Threshold values are a governance decision; this XIP does not fix them.
 - **O4.** v2 is a new Oracle, verifier router and registry plus an ERC-8262 amendment (public-input tables, a constrained `settlement_root`, `u128` threshold), not a verifier upgrade: a public-input layout change needs a full redeploy (ERC-8262 `docs/DEPLOYMENT.md`). The v1 Oracle and registry MUST stay live until every v1 trade is closed or past `expiresAt + RESOLUTION_GRACE`, and no v1 trade is flagged because of the migration.
 
@@ -581,7 +580,7 @@ The Oracle accepts only `result = true` PATTERN proofs (`ProofResultNegative`), 
 
 - **R1.** `registerTrade(tradeRef, jurisdictionId, subTradeCount)` MUST key the trade by `tradeId = keccak256(abi.encode(msg.sender, tradeRef))` (`computeTradeId`) and return it. A copied `tradeRef` registered by another address creates a different trade. Clients MUST pass `planSplit`'s random value as `tradeRef` and use the returned `tradeId` (SDK: Not yet implemented).
 - **R2.** `subTradeCount` MUST be in `[2, MAX_SUB_TRADES]` (`InvalidSubTradeCount`).
-- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is zero, and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade.
+- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or wider than the circuit's `u64` (v1), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade.
 - **R4.** It MUST revert `OpenTradeLimit` while the subject holds `MAX_OPEN_TRADES` open trades.
 - **R5.** It MUST revert `UnresolvedTrade` while the subject holds an unresolved trade. Detection is lazy: the registry compares `block.timestamp` with each open trade's `expiresAt` during the call.
 
@@ -597,7 +596,7 @@ These apply to `finalizeTrade` and to `abandonTrade` with at least one recorded 
 
 - **C1.** `settlement_root` (word 6) MUST equal `computeSettlementRoot(tradeId)`. Under v1 that is the shipped encoding over indices `[0, subTradeCount)`, with `bytes32(0)` for an unrecorded index, so an abandon proof binds to exactly the legs recorded. Under v2 it is the stored chain root (V4).
 - **C2.** The proof's `timestamp` (word 7) MUST be at or after `lastSettledAt` (`PatternProofPredatesLastLeg`). This replaces shipped check 3.9. The Oracle rejects future timestamps, so the proof was submitted after the last leg was recorded.
-- **C3.** `timestamp - time_window` (words 7 and 3) MUST be at or before `createdAt` (`PatternWindowExcludesTrade`). Under v2 leg timestamps are leg proof timestamps, which can precede `createdAt` by up to `MAX_PROOF_AGE`, so provers SHOULD use `time_window >= timestamp - createdAt + 1 hours`.
+- **C3.** `time_window` (word 3) MUST be at least `timestamp - createdAt` (word 7) (`PatternWindowTooShort`). Under v2 leg timestamps are leg proof timestamps, which can precede `createdAt` by up to `MAX_PROOF_AGE`, so provers SHOULD use `time_window >= timestamp - createdAt + 1 hours`.
 - **C4.** `reporting_threshold` (word 2) MUST equal `Settlement.reportingThreshold` (`ReportingThresholdMismatch`).
 - **C5.** v1 only: if the trade was registered with a plan proof, `tx_set_hash` (word 4) MUST equal `planTxSetHash` (`PatternTxSetMismatch`). Under v2 `tx_set_hash` is the chain root and C5 MUST NOT be applied.
 - **C6.** v2 only: the checks in V6.
@@ -611,7 +610,7 @@ These apply to `finalizeTrade` and to `abandonTrade` with at least one recorded 
 - **L4.** `expireTrade` is unchanged (shipped) and OPTIONAL to call. Lapse detection MUST NOT depend on it. An expired trade with recorded legs stays an unresolved trade until abandoned or flagged.
 - **L5.** `finalized` is true only after a successful `finalizeTrade`; `expired`, `abandoned` and `flagged` never imply it (shipped for `expired`). Consumers MUST read `finalized`.
 - **L6.** `isLegAuthorized(tradeId, index)` MUST return true only if the trade is registered and not closed, `block.timestamp <= expiresAt`, `index < subTradeCount` and is unrecorded, and the subject holds no unresolved trade. Venues SHOULD check it before executing a leg. The registry cannot see a leg a venue executes without asking.
-- **L7.** Governance can block closing: a recorded leg is revoked (`isAttestationRevoked`), the copied `reportingThreshold` is no longer registered in the Oracle, or the Oracle refuses PATTERN proofs (type paused, or verifier revoked without a replacement). For a revoked leg the recovery is one of: (a) `replaceRevokedLeg(tradeId, index, proofHash)` for an index whose leg is revoked, applying shipped checks 2.7 to 2.13 and G1 to the new proof; or (b) `abandonTrade` without a proof. ERC-8262 #38 decides which. For the other two causes, `abandonTrade` MUST accept no proof. A proof-less abandon of a trade with recorded legs emits `TradeAbandonedUnprovable` with its cause. L3 MUST NOT flag the trade while any cause holds.
+- **L7.** Governance can block closing: a recorded leg is revoked (`isAttestationRevoked`), the copied `reportingThreshold` is no longer registered in the Oracle, or the Oracle refuses PATTERN proofs (type paused, or verifier revoked without a replacement). While any cause holds, `abandonTrade` MUST accept no proof and L3 MUST NOT flag the trade. A proof-less abandon of a trade with recorded legs emits `TradeAbandonedUnprovable` with its cause.
 
 #### Plan proof (OPTIONAL)
 
@@ -660,7 +659,7 @@ For N >= 2, where the registry is deployed (Deployment), a client MUST perform t
 5. `computeSettlementRoot(tradeId)`; prove a STRUCTURING PATTERN proof with that `settlement_root` and a `timestamp` at or after `createdAt` (SDK: `notBefore: createdAt`); submit it to the Oracle within `MAX_PROOF_AGE`.
 6. `finalizeTrade(tradeId, patternProofHash, patternPublicInputs)` before `expiresAt`.
 
-Target flow (Not yet implemented): step 2 becomes `tradeId = registerTrade(tradeRef, jurisdictionId, N)` (or `registerTradeWithPlan`); in step 5 the closing proof follows C1 to C5 (`time_window` reaching back to `createdAt`, `reporting_threshold` equal to the copied value); a revoked leg blocks step 6 (C7) until recovered (L7); a trade that cannot be finalized is closed with `abandonTrade`. Under v2 each leg is proved on the previous leg's `settlement_link_out` and recorded in chain order with its public inputs.
+Target flow (Not yet implemented): step 2 becomes `tradeId = registerTrade(tradeRef, jurisdictionId, N)` (or `registerTradeWithPlan`); in step 5 the closing proof follows C1 to C5 (`time_window` reaching back to `createdAt`, `reporting_threshold` equal to the copied value); a revoked leg blocks step 6 (C7), and the trade is then abandoned without a proof (L7); a trade that cannot be finalized is closed with `abandonTrade`. Under v2 each leg is proved on the previous leg's `settlement_link_out` and recorded in chain order with its public inputs.
 
 ### SDK integration
 
@@ -898,7 +897,7 @@ Prototype harness `test/research/StructuringAttacks.t.sol` (ERC-8262 `research/a
 | `test_attack_tradeIdFrontrun`                | Bob registers Alice's trade first                          | R1                           | Bob's call creates `keccak256(abi.encode(bob, ref))`; Alice registers    |
 | `test_attack_foreignThreshold`               | Closing proof at another jurisdiction's higher threshold   | C4                           | `ReportingThresholdMismatch(10000, 999999)`                              |
 | `test_attack_patternPredatesLastLeg`         | Closing proof dated between leg 0 and leg 1                | C2                           | `PatternProofPredatesLastLeg`                                            |
-| `test_attack_windowDoesNotCoverLegs`         | Legs over three days, one-hour window                      | C3                           | `PatternWindowExcludesTrade`                                             |
+| `test_attack_windowDoesNotCoverLegs`         | Legs over three days, one-hour window                      | C3                           | `PatternWindowTooShort`                                                  |
 | `test_attack_moreLegsThanCircuitCapacity`    | 17 legs finalized by one proof                             | R2                           | `InvalidSubTradeCount(17)`                                               |
 | `test_attack_abandonAndRepeat`               | Fully paid, never finalized, expired, then a new split     | R5                           | `UnresolvedTrade`                                                        |
 | `test_attack_abandonWithoutExpireCall`       | Same, nobody calls `expireTrade`                           | R5 (lazy)                    | `UnresolvedTrade`                                                        |
@@ -986,7 +985,7 @@ Under the target, a registered split closes only with a STRUCTURING proof bound 
 6. **Unsplit and unregistered trades.** Trades at or below `splitThreshold`, and legs a venue executes without the registry, are not checked. `isLegAuthorized` helps only at venues that call it.
 7. **Separate trades.** Each trade is analyzed alone, so several trades each below the threshold pass. That needs history across a subject's trades.
 8. **Jurisdiction choice.** The subject picks `jurisdictionId`, so the most lenient supported threshold applies. That needs a jurisdiction credential bound to the subject.
-9. **Abandonment and flag rate.** A subject can close part-paid trades with `abandonTrade`, or let up to `MAX_OPEN_TRADES` trades lapse and be flagged every 37 days. Each outcome is public (`TradeAbandoned`, `TradeAbandonedUnprovable`, `TradeFlaggedUnresolved`, `flaggedTradeCount`), not prevented. An abandon proof asserts no structuring, so abandonment discloses nothing. Under L7 option (b), a trade whose leg a guardian revoked closes without any proof and is not flagged.
+9. **Abandonment and flag rate.** A subject can close part-paid trades with `abandonTrade`, or let up to `MAX_OPEN_TRADES` trades lapse and be flagged every 37 days. Each outcome is public (`TradeAbandoned`, `TradeAbandonedUnprovable`, `TradeFlaggedUnresolved`, `flaggedTradeCount`), not prevented. An abandon proof asserts no structuring, so abandonment discloses nothing. Under L7, a trade whose leg a guardian revoked closes without any proof and is not flagged.
 10. **Analysis after payment.** The closing analysis runs after the legs pay unless the OPTIONAL plan proof is used, and under v1 that proof analyzes a prover-chosen set.
 
 ### Information leakage from split count
@@ -1023,7 +1022,7 @@ Under the target, R4 and R5 add per-subject contention in the registry: one subj
 
 ### Oracle threshold change mid-trade
 
-The threshold is copied at registration (R3), so a change through `setJurisdictionReportingThreshold` affects only later trades. If governance removes the copied value from the Oracle's registered-threshold set while a trade is open, every PATTERN proof at that value fails Oracle validation (`InvalidReportingThreshold`), so the trade cannot be finalized; the subject abandons it without a proof (L7) and it is not flagged. Governance SHOULD NOT revoke a threshold that open trades still carry.
+The threshold is copied at registration (R3), so a later `registerReportingThreshold(jurisdictionId, threshold)` affects only later trades. If governance removes the copied value from the Oracle's registered-threshold set while a trade is open, every PATTERN proof at that value fails Oracle validation (`InvalidReportingThreshold`), so the trade cannot be finalized; the subject abandons it without a proof (L7) and it is not flagged. Governance SHOULD NOT revoke a threshold that open trades still carry.
 
 ### Lapse with paid legs
 

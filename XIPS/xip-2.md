@@ -317,8 +317,8 @@ async function provePlan(
 
 - `ExecutionPlan.tradeId` becomes `tradeRef`. The on-chain `tradeId` is `registerTrade`'s return value (or the `TradeRegistered` log), known only after inclusion.
 - Pre-leg checks (rule 7) MUST also require `isLegAuthorized(tradeId, i)` (XIP-1 L6).
-- Abort with a recorded leg MUST call `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` with a STRUCTURING proof bound to the recorded legs (XIP-1 L2) before `expiresAt + RESOLUTION_GRACE`. Otherwise the trade blocks the subject (R5, G3) and is then publicly flagged (L3). With no leg recorded the caller MAY abandon or let the trade lapse. A governance-blocked trade is abandoned without a proof (L7).
-- A revoked leg blocks `finalizeTrade` (C7) until recovered (L7).
+- Abort with a recorded leg MUST call `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` with a STRUCTURING proof bound to the recorded legs (XIP-1 L2) before `expiresAt + RESOLUTION_GRACE`. Otherwise the trade blocks the subject (R5, G3) and is then publicly flagged (L3). With no leg recorded the caller MAY abandon or let the trade lapse.
+- A revoked leg blocks `finalizeTrade` (C7). In that case, or when another XIP-1 L7 cause holds, the caller calls `abandonTrade` without a proof, and the trade is not flagged.
 
 ### SDK exports
 
