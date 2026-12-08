@@ -15,7 +15,7 @@ XIPs are the primary mechanism for proposing changes to the Xochi protocol -- ne
 
 ## Process
 
-[XIP-0](XIPS/xip-0.md) is the single source for statuses, who approves each transition, required sections, and frontmatter. In short: open a discussion issue, open a pull request from the template, get one approving review from someone who is not an author, and the editor assigns a number on merge. Authors do not merge their own XIPs; branch protection enforces this.
+[XIP-0](XIPS/xip-0.md) is the single source for statuses, who approves each transition, required sections, and frontmatter. In short: open a discussion issue, open a pull request from the template, get an approving review from the approver (@bloo-berries), and the editor assigns a number on merge. Authors do not merge their own XIPs.
 
 ## Writing a XIP
 

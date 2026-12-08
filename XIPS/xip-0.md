@@ -81,18 +81,19 @@ Every XIP MUST include YAML frontmatter with these fields:
 
 ### Status transitions
 
-| From                  | To          | Actor  | Condition                                                                                       |
-| --------------------- | ----------- | ------ | ----------------------------------------------------------------------------------------------- |
-| Draft                 | Review      | Author | Spec complete; for Protocol and Interface XIPs, matches any merged implementation (see below)   |
-| Review                | Last Call   | Editor | No open blocking issues; deadline set to 14 days from the transition date                       |
-| Last Call             | Review      | Editor | A blocking issue is raised                                                                      |
-| Last Call             | Approved    | Editor | Deadline passed with no open blocking issues                                                    |
-| Approved              | Implemented | Editor | Code deployed and `implementation` set                                                          |
-| Draft, Review         | Deferred    | Editor | 90 days (Draft) or 60 days (Review) without a commit to the XIP file                            |
-| Deferred              | Draft       | Author | Author resumes work                                                                             |
-| Any non-terminal      | Withdrawn   | Author | Author pulls the proposal; the editor MAY act if the author is unresponsive for 90 days         |
-| Review, Last Call     | Rejected    | Editor | Missing Security Considerations, or an unresolved blocking issue the author declines to address |
-| Approved, Implemented | Superseded  | Editor | A later XIP with `supersedes` reaches Approved                                                  |
+| From                  | To          | Actor            | Condition                                                                                       |
+| --------------------- | ----------- | ---------------- | ----------------------------------------------------------------------------------------------- |
+| Draft                 | Review      | Author           | Spec complete; for Protocol and Interface XIPs, matches any merged implementation (see below)   |
+| Review                | Last Call   | Editor           | No open blocking issues; deadline set to 14 days from the transition date                       |
+| Review                | Draft       | Editor or Author | Spec no longer matches the merged implementation, or a substantive redesign                     |
+| Last Call             | Review      | Editor           | A blocking issue is raised                                                                      |
+| Last Call             | Approved    | Editor           | Deadline passed with no open blocking issues                                                    |
+| Approved              | Implemented | Editor           | Code deployed and `implementation` set                                                          |
+| Draft, Review         | Deferred    | Editor           | 90 days (Draft) or 60 days (Review) without a commit to the XIP file                            |
+| Deferred              | Draft       | Author           | Author resumes work                                                                             |
+| Any non-terminal      | Withdrawn   | Author           | Author pulls the proposal; the editor MAY act if the author is unresponsive for 90 days         |
+| Review, Last Call     | Rejected    | Editor           | Missing Security Considerations, or an unresolved blocking issue the author declines to address |
+| Approved, Implemented | Superseded  | Editor           | A later XIP with `supersedes` reaches Approved                                                  |
 
 Every transition is made by a pull request that changes `status` and adds a History line. Re-entering Last Call restarts the 14 days.
 
@@ -100,7 +101,9 @@ A **blocking issue** is an unresolved review thread or discussion comment that c
 
 ### Approval
 
-Every pull request that adds or changes a file under `XIPS/` MUST have at least one approving review from a person who is not an author of that XIP, and authors MUST NOT merge their own XIP's pull requests. This is enforced by branch protection on `main`: one approving review, stale approvals dismissed on new commits, approval of the last push, resolved conversations, and no administrator bypass.
+Every pull request that adds or changes a file under `XIPS/` MUST have an approving review from the approver, @bloo-berries. For a XIP that @bloo-berries authors, another editor who is not an author approves. Authors MUST NOT merge their own XIP's pull requests.
+
+Branch protection on `main` enforces one approving review, dismissal of stale approvals, approval of the last push, resolved conversations, and no administrator bypass. `.github/CODEOWNERS` names the approver for `XIPS/`. Who approves and who merges is policy, not a setting.
 
 ### Spec and code
 
@@ -112,7 +115,7 @@ A merged XIP MUST NOT be deleted. Removal is a transition to Withdrawn or Reject
 
 ### Editorial process
 
-The editors are the members of the core team with admin rights on this repository. The editor is responsible for:
+The editors are @DROOdotFOO, @jer117 and @bloo-berries. An editor MUST NOT make a transition on a XIP they author; another editor does. The editor is responsible for:
 
 1. Assigning proposal numbers on merge.
 2. Checking frontmatter, including that `discussions-to` resolves to this XIP's own issue.
@@ -135,7 +138,7 @@ A substantive change is any change to a line containing a BCP 14 key word, an in
 
 ### Bootstrap
 
-XIP-0 was adopted as Implemented without Review or Last Call because no process existed to review it. Its 2026-11-12 amendment is the last substantive change made in place; later substantive changes to XIP-0 require a superseding Meta XIP.
+XIP-0 was adopted as Implemented without Review or Last Call because no process existed to review it. The amendment merged in #8 is the last substantive change made in place; later substantive changes to XIP-0 require a superseding Meta XIP.
 
 ## Security Considerations
 
@@ -156,7 +159,7 @@ If no non-author reviewer is available, proposals stall in Review rather than me
 ## History
 
 - 2026-04-07: Implemented (bootstrap).
-- 2026-11-12: Amended in place under the bootstrap clause: non-author approval, status table with actors, Rejected and Superseded statuses, History requirement, spec-and-code rule, Trust boundaries subsection, `discussions-to` fixed to #5. PR #8.
+- 2026-12-08: Amended in place under the bootstrap clause: named editors and approver, non-author approval, status table with actors, Review -> Draft, Rejected and Superseded statuses, History requirement, spec-and-code rule, Trust boundaries subsection, `discussions-to` fixed to #5. PR #8.
 
 ## Copyright
 
