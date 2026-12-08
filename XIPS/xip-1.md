@@ -368,12 +368,13 @@ interface ISettlementRegistry {
         uint8 jurisdictionId;
         uint8 subTradeCount;
         uint8 settledCount;
-        uint64 lastSettledAt; // block time of the latest recorded leg, 0 before any
-        uint256 reportingThreshold; // copied from the Oracle at registration
         uint256 createdAt;
         uint256 expiresAt;
         bool finalized; // true only after a successful finalizeTrade
         bool expired; // true only after expireTrade
+        uint64 lastSettledAt; // block time of the latest recorded leg, 0 before any
+        uint64 reportingThreshold; // copied from the Oracle at registration
+        // Lifecycle (#39) and plan proof fields, appended after #38's:
         bool abandoned; // true only after a successful abandonTrade
         bool flagged; // true only after flagUnresolvedTrade: permanently unresolved
         bytes32 planTxSetHash; // tx_set_hash of the plan proof, zero without one
