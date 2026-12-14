@@ -202,9 +202,9 @@ The registry is immutable: no owner, no pause, no upgrade path. The Oracle addre
 constructor(address oracle_); // reverts ZeroAddress() if oracle_ == address(0)
 ```
 
-`oracle_` MUST be a deployed `ERC8262Oracle` whose router (`verifier()`, immutable) is an `ERC8262Verifier` from the same release. The constructor reads `resumeCount` and `invalidationCount` on the Oracle and `resumeCount` and `revocationCount` on the router, and reverts against a pair without them (anything before ERC-8262 `78eab2c`, such as the v4 testnet pair). The registry also calls `isAttestationRevoked`, `jurisdictionReportingThreshold`, `isValidReportingThreshold`, `paused`, `isProofTypePaused` and the router's `resolveVerifier`. These are on `ERC8262Oracle` and `ERC8262Verifier` but not on `IERC8262Oracle`, whose `interfaceId` (`0x7eaed86a`) stays unchanged. The address is exposed as `oracle()`.
+`oracle_` MUST be a deployed `ERC8262Oracle` whose router (`verifier()`, immutable) is an `ERC8262Verifier` from the same release. The constructor MUST read `resumeCount` and `invalidationCount` on the Oracle and `resumeCount` and `revocationCount` on the router, and so reverts against any pair older than ERC-8262 `78eab2c`. The registry also calls `isAttestationRevoked`, `jurisdictionReportingThreshold`, `isValidReportingThreshold`, `paused`, `isProofTypePaused` and the router's `resolveVerifier`. These are on `ERC8262Oracle` and `ERC8262Verifier` but not on `IERC8262Oracle`, whose `interfaceId` (`0x7eaed86a`) stays unchanged. The address is exposed as `oracle()`.
 
-The registry is optional. It is outside ERC-8262's audit scope and MUST NOT be used on a chain before its audit (ERC-8262 `docs/audit/scope.md`). `deploySettlementRegistry` allows it only on test chains (84532, 11155111, 31337). `deployments/<chainId>.json` is the only official address source, and a zero `SettlementRegistry` there means not deployed. The registry listed for 84532 and 11155111 at `78eab2c` (`0x215A7AF6423689fF08975c9Be1A6a87BE07c34e8`) is the `38dd577` registry on the v4 pair; the `78eab2c` registry needs a new Oracle and router (ERC-8262 `docs/DEPLOYMENT.md`). Anyone can CREATE2 the registry at its predicted address, so clients MUST NOT derive the address. Without a registry, N >= 2 cannot execute.
+The registry is optional. It is outside ERC-8262's audit scope and MUST NOT be used on a chain before its audit (ERC-8262 `docs/audit/scope.md`). Clients MUST take its address from the deployment record (Reference Implementation) and MUST NOT derive it. Without a registry, N >= 2 cannot execute.
 
 #### Interface
 
@@ -361,6 +361,7 @@ interface ISettlementRegistry {
     function isLegAuthorized(bytes32 tradeId, uint8 index) external view returns (bool authorized);
     function openTrades(address subject) external view returns (bytes32[] memory tradeIds);
     function flaggedTradeCount(address subject) external view returns (uint256 count);
+    function effectiveReportingThreshold(bytes32 tradeId) external view returns (uint256 threshold); // L9
 }
 ```
 
@@ -488,14 +489,15 @@ Every rule in this section is normative. Shipped means ERC-8262 `78eab2c` (#73 a
 
 The goal is that splitting does not change whether a trade is reportable, and that a split which moved value does not disappear without a public record. Under these rules a registered split closes only through `finalizeTrade` or `abandonTrade` with a STRUCTURING PATTERN proof bound to its legs and to the trade jurisdiction's threshold, through `abandonTrade` without a proof when governance blocks closing (L7), or by being publicly flagged unresolved.
 
-| Layer                               | Rules                            | Status                                     |
-| ----------------------------------- | -------------------------------- | ------------------------------------------ |
-| Reporting threshold table (Oracle)  | O1-O3                            | Shipped (#38)                              |
-| Registration, leg and closing rules | R1-R3, G1, G2, C1-C4, C7         | Shipped (#38)                              |
-| Governance-blocked closing          | L7, L8 (L2 without a proof)      | Shipped (#38; leg revocation cache #76)    |
-| Lifecycle                           | R4, R5, G3, L1-L6 (except below) | Not yet implemented (#39)                  |
-| Plan proof                          | P1-P3, C5                        | OPTIONAL; Not yet implemented              |
-| Leg chain (v2 circuits)             | V0-V8, C6, O4                    | REQUIRED target; Not yet implemented (#40) |
+| Layer                               | Rules                                | Status                                                           |
+| ----------------------------------- | ------------------------------------ | ---------------------------------------------------------------- |
+| Reporting threshold table (Oracle)  | O1, O2, O3 unit                      | Shipped (#38)                                                    |
+| Threshold bound                     | O3 bound                             | Governance MUST; checked only by R3, `DeploymentConfig`, circuit |
+| Registration, leg and closing rules | R1-R3, G1, G2, C1-C4, C7             | Shipped (#38)                                                    |
+| Governance-blocked closing          | L7, L8 (L2 without a proof)          | Shipped (#38; leg revocation cache #76)                          |
+| Lifecycle                           | R4, R5, G3, L1-L6, L9 (except below) | Not yet implemented (#39)                                        |
+| Plan proof                          | P1-P3, C5                            | OPTIONAL; Not yet implemented                                    |
+| Leg chain (v2 circuits)             | V0-V8, C6, O4                        | REQUIRED target; Not yet implemented (#40)                       |
 
 Within the lifecycle rules, L4 and L5 (for `expired` and `abandoned`), the `abandoned` refusals in G2 and L1, and the proof-less path of L2 are shipped.
 
@@ -522,7 +524,7 @@ The Oracle accepts only `result = true` PATTERN proofs (`ProofResultNegative`), 
 | `RESOLUTION_GRACE`          | `30 days`                                                        |
 | `PLAN_PROOF_MAX_AGE`        | `1 hours`                                                        |
 
-`RESOLUTION_GRACE` is 30 days because an abandon proof has to stay provable for the whole grace period. A closing proof needs `time_window >= timestamp - createdAt` (C3) and the Oracle caps `time_window` at `MAX_TIME_WINDOW = 90 days`, so a closing proof exists only until `createdAt + 90 days`, and an abandon with a proof is possible until `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. With an unextended deadline that is `createdAt + 37 days`, and `createdAt + 44 days` at the 14-day extension cap (L8); only a deadline pushed past `createdAt + 60 days` by repeated governance resumes leaves less than the full grace. Thirty days also covers an operational outage, and it bounds how often one address can lapse trades: at most `MAX_OPEN_TRADES` per 37 days, each publicly flagged.
+`RESOLUTION_GRACE` is 30 days so an abandon proof stays provable through it: C3 and the Oracle's 90-day `MAX_TIME_WINDOW` mean an abandon with a proof is possible until `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. That is `createdAt + 37 days` unextended and `createdAt + 44 days` at the 14-day extension cap (L8); only a deadline pushed past `createdAt + 60 days` leaves less. It also covers an outage and limits one address to `MAX_OPEN_TRADES` flagged lapses per 37 days.
 
 `MAX_OPEN_TRADES` is 4. Lazy lapse detection makes `registerTrade`, `recordSubSettlement` (G3) and `isLegAuthorized` scan the subject's open trades, and a fixed table bounds that scan. Four is the value the lifecycle prototype used with every honest flow passing, including two concurrent splits and a lapsed split alongside an in-flight one. The registry-hardening prototype's limit of 3 counted only part-paid trades and needed a separate release call; counting every open trade is simpler once lapses are detected lazily.
 
@@ -532,16 +534,16 @@ The Oracle accepts only `result = true` PATTERN proofs (`ProofResultNegative`), 
 
 - **O1.** The Oracle MUST hold one reporting threshold per jurisdiction, read with `jurisdictionReportingThreshold(jurisdictionId)` and written with `registerReportingThreshold(jurisdictionId, threshold)` under `REGISTRAR_ROLE`. Each write MUST emit `JurisdictionReportingThresholdSet`. A `jurisdictionId` above 4 reverts `InvalidJurisdiction`. `threshold == 0` unsets the jurisdiction (the registry then refuses new trades there) without touching the registered set. The write is not in the Timelock's 6-hour tier, so it takes the 24-hour default tier, because raising a jurisdiction's threshold weakens anti-structuring for its new trades; that binds only where the Timelock alone holds `REGISTRAR_ROLE`. `revokeReportingThreshold` stays in the 6-hour tier. Shipped.
 - **O2.** A non-zero write MUST add the value to the Oracle's registered reporting-threshold set if it is absent (`ReportingThresholdRegistered`, and a `resumeCount` bump), so jurisdictions can share a value and PATTERN proofs at it pass the Oracle's own validation. Shipped.
-- **O3.** The threshold is in the unit of the deployed pattern circuit's amounts: whole units of the jurisdiction's reporting currency under v1 (it MUST NOT exceed the v1 circuit's `MAX_REPORTING_THRESHOLD = 204962515653461695`), 18-decimal base units of the reporting currency under v2. Threshold values are a governance decision; this XIP does not fix them. Shipped: the Oracle accepts a larger value; the registry refuses to register trades on it (R3) and `DeploymentConfig` refuses it at bootstrap.
+- **O3.** The threshold is in the unit of the deployed pattern circuit's amounts: whole units of the jurisdiction's reporting currency under v1 (it MUST NOT exceed the v1 circuit's `MAX_REPORTING_THRESHOLD = 204962515653461695`), 18-decimal base units of the reporting currency under v2. Threshold values are a governance decision; this XIP does not fix them. The bound is a governance MUST that the Oracle does not enforce (`registerReportingThreshold` accepts any value). Only the registry (R3), `DeploymentConfig` at bootstrap and the circuit check it: `circuits/pattern/src/main.nr` asserts `reporting_threshold <= MAX_REPORTING_THRESHOLD`, so no PATTERN proof exists above it. Shipped consequence: re-pointing a jurisdiction to a value above the bound still counts as a completed rotation (L7), so open trades whose copied value was revoked can abandon without a proof while no new trade can register there; L9 removes this.
 - **O4.** v2 is a new Oracle, verifier router and registry plus an ERC-8262 amendment (public-input tables, a constrained `settlement_root`, `u128` threshold), not a verifier upgrade: a public-input layout change needs a full redeploy (ERC-8262 `docs/DEPLOYMENT.md`). The v1 Oracle and registry MUST stay live until every v1 trade is closed or past `expiresAt + RESOLUTION_GRACE`, and no v1 trade is flagged because of the migration.
 
 #### Registration rules
 
 - **R1.** `registerTrade(tradeRef, jurisdictionId, subTradeCount)` MUST key the trade by `tradeId = keccak256(abi.encode(msg.sender, tradeRef))` (`computeTradeId`) and return it. A copied `tradeRef` registered by another address creates a different trade. Clients MUST pass `planSplit`'s random value as `tradeRef` and use the returned `tradeId`. Shipped (SDK: Not yet implemented).
 - **R2.** `subTradeCount` MUST be in `[2, MAX_SUB_TRADES]` (`InvalidSubTradeCount`). Shipped.
-- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or above `MAX_REPORTING_THRESHOLD` (O3), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade's threshold. Shipped.
+- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or above `PATTERN_MAX_REPORTING_THRESHOLD` (O3), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade's threshold. Shipped.
 - **R4.** It MUST revert `OpenTradeLimit` while the subject holds `MAX_OPEN_TRADES` open trades.
-- **R5.** It MUST revert `UnresolvedTrade` while the subject holds an unresolved trade. Detection is lazy: the registry compares `block.timestamp` with each open trade's `expiresAt` during the call.
+- **R5.** It MUST revert `UnresolvedTrade` while the subject holds an unresolved trade. Detection is lazy: the registry compares `block.timestamp` with each open trade's `expiresAt` during the call. R4, R5 and G3 do not count a trade on which L7 cause 2 or 3 holds (L9).
 
 #### Leg rules
 
@@ -565,17 +567,17 @@ These apply to `finalizeTrade` and to `abandonTrade` with a closing proof (#39) 
 
 - **L1.** `finalizeTrade` keeps checks 3.1 to 3.14, applies C1 to C7, MUST revert on an abandoned (shipped) or flagged trade, and frees the trade's open slot.
 - **L2.** `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` is subject-only (`NotTradeSubject`). It MUST revert if the trade is finalized, abandoned or flagged, and is callable before or after `expiresAt` until the trade is flagged. With no leg recorded, or when L7 opens it, the proof arguments are ignored. Otherwise it MUST apply the closing proof rules. It sets `abandoned = true`, MUST NOT set `finalized`, frees the open slot and emits `TradeAbandoned`. Under v2 it also records `aggregate_reportable` (V6). Shipped: only the L7 path; without an open L7 cause it reverts `ClosingNotBlocked` or `ClosingBlockedTransiently`.
-- **L3.** `flagUnresolvedTrade(tradeId)` is callable by anyone. It MUST revert `TradeNotFlaggable` unless the trade is an unresolved trade, `unprovableCause(tradeId) == 0`, `canAbandon(tradeId)` is closed, and `block.timestamp > expiresAt + RESOLUTION_GRACE`. It sets the permanent `flagged` field, MUST NOT set `finalized` or `abandoned`, increments `flaggedTradeCount(subject)`, frees the open slot (which releases R5 for the subject) and emits `TradeFlaggedUnresolved`. `abandonTrade` and `finalizeTrade` MUST revert on a flagged trade.
+- **L3.** `flagUnresolvedTrade(tradeId)` is callable by anyone. It MUST revert `TradeNotFlaggable` unless the trade is an unresolved trade, no L7 cause 2 or 3 holds, `canAbandon(tradeId)` is closed, and `block.timestamp > expiresAt + RESOLUTION_GRACE`. It sets the permanent `flagged` field, MUST NOT set `finalized` or `abandoned`, increments `flaggedTradeCount(subject)`, frees the open slot (which releases R5 for the subject) and emits `TradeFlaggedUnresolved`. `abandonTrade` and `finalizeTrade` MUST revert on a flagged trade.
 - **L4.** `expireTrade` is OPTIONAL to call (shipped, check 5). Lapse detection MUST NOT depend on it. An expired trade with recorded legs stays an unresolved trade until abandoned or flagged.
 - **L5.** `finalized` is true only after a successful `finalizeTrade`; `expired`, `abandoned` and `flagged` never imply it (shipped for `expired` and `abandoned`). Consumers MUST read `finalized`.
-- **L6.** `isLegAuthorized(tradeId, index)` MUST return true only if the trade is registered and not closed, `block.timestamp <= expiresAt`, `index < subTradeCount` and is unrecorded, no L7 cause holds, and the subject holds no unresolved trade. Venues SHOULD check it before executing a leg. The registry cannot see a leg a venue executes without asking.
+- **L6.** `isLegAuthorized(tradeId, index)` MUST return true only if the trade is registered and not closed, `block.timestamp <= expiresAt`, `index < subTradeCount` and is unrecorded, no L7 cause holds, and the subject holds no unresolved trade. Venues SHOULD check it before executing a leg. The registry cannot see a leg a venue executes without asking. A cause that appears between the venue's check and `recordSubSettlement` leaves a paid leg unrecordable until the cause lifts, within the leg attestation's TTL. The view reads every recorded leg's revocation (up to 16 external calls), so venues SHOULD call it off-chain.
 - **L7.** Governance can block closing. `unprovableCause(tradeId)` MUST return the lowest cause that holds, or 0:
 
   1. a recorded leg is revoked (`isAttestationRevoked`);
   2. the copied `reportingThreshold` is no longer registered (`isValidReportingThreshold`);
   3. the Oracle refuses PATTERN proofs: the Oracle is paused or has PATTERN paused, or the router's `resolveVerifier(PATTERN)` reverts or returns zero (router paused, router PATTERN paused, no PATTERN verifier). The router never revokes its current version, so a revoked verifier cannot leave PATTERN without one.
 
-  While any cause holds, `recordSubSettlement` MUST revert `TradeUnprovable(tradeId, cause)` and L3 MUST NOT flag the trade. `abandonTrade` without a proof MUST succeed exactly when `canAbandon(tradeId)` returns `open`, which holds iff the trade is neither finalized nor abandoned and:
+  While any cause holds, `recordSubSettlement` MUST revert `TradeUnprovable(tradeId, cause)`; L3 MUST NOT flag the trade while cause 2 or 3 holds. `abandonTrade` without a proof MUST succeed exactly when `canAbandon(tradeId)` returns `open`, which holds iff the trade is neither finalized nor abandoned and:
 
   - cause 1 holds, at any time, also after `expiresAt` and `expireTrade`; or
   - cause 2 holds and the jurisdiction's current `jurisdictionReportingThreshold` is another registered value (a completed rotation), at any time; or
@@ -586,24 +588,32 @@ These apply to `finalizeTrade` and to `abandonTrade` with a closing proof (#39) 
 
 - **L8.** `markBlocked(tradeId)` is permissionless and repeatable. It MUST revert `TradeNotFound`, `TradeAlreadyFinalized` or `TradeAlreadyAbandoned`, then:
 
-  - **Up to `expiresAt`** it MUST revert `ClosingNotBlocked` unless a cause holds. It starts a new observation (`since = block.timestamp`, `epoch` = resume epoch) if the trade was never marked or the epoch changed, and otherwise keeps `since`. It then sets `expiresAt = max(expiresAt, min(max(min(now + TRADE_TTL, createdAt + 2 * TRADE_TTL), since + MIN_BLOCK_BEFORE_DEADLINE), createdAt + MAX_TRADE_LIFETIME))`, so the trade can record and finalize after the cause lifts, a block early in the trade extends nothing, and a block first seen in the last day before the 14-day cap keeps its day.
-  - **Past `expiresAt`** it seals: it MUST succeed iff `canAbandon` is open, for any cause, extends nothing, and stores that cause (`sealedCause`, first seal only), so the abandon stays open whatever resumes later. Otherwise it reverts `TradeExpiredError`.
-  - It emits `TradeMarkedBlocked(tradeId, cause, blockedSince, expiresAt)`; a seal is the event with `block.timestamp > expiresAt`, and a cause 1 seal may carry `blockedSince = 0`.
+  - **Up to `expiresAt`** it MUST revert `ClosingNotBlocked` unless a cause holds. It starts an observation (`since = block.timestamp`, `epoch` = resume epoch) if none exists or the epoch changed, else keeps `since`, and sets `expiresAt = max(expiresAt, min(max(min(now + TRADE_TTL, createdAt + 2 * TRADE_TTL), since + MIN_BLOCK_BEFORE_DEADLINE), createdAt + MAX_TRADE_LIFETIME))`: one TTL after the mark, at most 14 days after `createdAt`, but at least a day after `since`.
+  - **Past `expiresAt`** it seals: it MUST succeed iff `canAbandon` is open, for any cause, extends nothing, and stores the cause on the first seal (`sealedCause`), so no later resume closes the abandon. Otherwise it reverts `TradeExpiredError`.
+  - It emits `TradeMarkedBlocked(tradeId, cause, blockedSince, expiresAt)`; a seal is the event with `block.timestamp > expiresAt`. A seal opened by cause 1 or a completed rotation may carry `blockedSince = 0`, and a repeat seal emits the live cause, which can differ from `sealedCause`.
 
-  Keeper duties. Wallets, SDK keepers and other keepers MUST call `markBlocked` whenever they observe a cause (`TradeUnprovable`, `unprovableCause != 0`) on an open trade, and again after every unpause or other resume while a cause holds. After `expiresAt` they MUST seal, or the subject abandon, in the first block in which `canAbandon` is open. Integrators MUST account for these residuals, which the registry does not prevent:
+  Keeper duties. Wallets, SDK keepers and other keepers MUST call `markBlocked` whenever they observe a cause (`TradeUnprovable`, `unprovableCause != 0`) on an open trade, and again after every resume while a cause holds. After `expiresAt` they MUST seal, or the subject abandon, in the first block in which `canAbandon` is open. Integrators MUST account for these residuals:
 
-  1. A block that spans `expiresAt` and that nobody marked gives no abandon, except under cause 1 or a completed rotation.
-  2. Before `expiresAt` any resume (any unpause at the Oracle or router, a new value in the registered-threshold set for any jurisdiction, a first PATTERN verifier) breaks continuity, even one unrelated to the trade; the next mark restarts the observation. After `expiresAt`, a resume before anyone seals or abandons closes the abandon for good, and the trade can then only be expired. Per-resume timestamps in the Oracle and router would remove this (deferred, #39).
-  3. A completed rotation counts as permanent, although governance could re-register the old value and make the trade finalizable again; a trade sealed on it stays abandonable.
-  4. Past the 14-day cap each mark leaves the block exactly its day, so the abandon opens once a resume-free day passes after a mark. A block that sees a governance resume at least every 24 hours, each re-marked, from about day 13 to day 89 reaches the 90-day ceiling with less than a day and cannot be abandoned.
+  1. A block that spans `expiresAt` unmarked gives no abandon, except under cause 1 or a completed rotation. Under L9 such a trade does not block its subject while the cause holds, but if the cause lifts after `createdAt + 90 days` no closing proof exists and the trade is flagged (L3).
+  2. Before `expiresAt`, any resume breaks continuity, even one unrelated to the trade: a global `unpause` or `unpauseProofType(PATTERN)` at the Oracle or router, a new value in the registered-threshold set, a first PATTERN verifier. Unpausing another proof type does not. After `expiresAt`, a resume before the seal or abandon closes the abandon for good. Per-resume timestamps would remove this (deferred, #39).
+  3. A completed rotation counts as permanent, though governance could re-register the old value; a trade sealed on it stays abandonable.
+  4. Past the 14-day cap each mark gives the block exactly its day. A block re-marked after resumes at least every 24 hours from about day 13 to day 89 reaches the 90-day ceiling with less than a day and cannot be abandoned.
 
-  Whole-transaction gas (Gas): about 123k for a first mark, 106k for a repeat or a seal, 97k for a sealed `abandonTrade`.
+  Gas: about 102k for a first mark, 85k for a repeat or a seal, 76k for a sealed `abandonTrade` (Gas).
+
+- **L9.** Target (Not yet implemented, #39), amending L7:
+
+  1. **Rotation re-base.** A trade's effective threshold is its copied `reportingThreshold` while that value is registered; otherwise the jurisdiction's current value, if it is non-zero, at most `PATTERN_MAX_REPORTING_THRESHOLD`, registered and different from the copied value (a completed rotation). Cause 2 holds only when no effective threshold exists. C4 compares `reporting_threshold` with the effective threshold, exposed as `effectiveReportingThreshold(tradeId)`. A completed rotation then keeps the trade recordable and closable with a proof, and no longer opens the proof-less abandon.
+  2. **Cause 1 needs a proof.** While neither cause 2 nor 3 holds, a revoked leg does not open `canAbandon`; `abandonTrade` applies the closing proof rules (L2, which exclude C7).
+  3. **No lockout.** R4, R5 and G3 MUST NOT count a trade on which cause 2 or 3 holds, and L3 MUST NOT flag it. Such a trade stays open, unflagged and harmless to its subject until the cause lifts or the abandon opens.
+
+  Without 1 and 2 a subject who sees a queued threshold revocation (Timelock, 6 hours) or verifier-version revocation can register and pay legs before it executes and close without analysis (Governance blocks). Without 3 an unmarked governance block that spans the deadline blocks its subject forever.
 
 #### Plan proof (OPTIONAL)
 
 - **P1.** `registerTradeWithPlan(tradeRef, jurisdictionId, subTradeCount, planProofHash, planPublicInputs)` applies R1 to R5 and then MUST check the plan proof: PATTERN type, same subject, not revoked, unused (then marked used), public inputs hash, `analysis_type == 1`, `reporting_threshold == Settlement.reportingThreshold`, `settlement_root == computePlanRoot(tradeId, jurisdictionId, subTradeCount)`, and `timestamp >= block.timestamp - PLAN_PROOF_MAX_AGE` (`PlanProofStale`). `computePlanRoot` is `bytes32(uint256(keccak256(abi.encode(address(this), tradeId, jurisdictionId, subTradeCount))) % BN254_FR_MODULUS)`.
 - **P2.** It stores the plan's `tx_set_hash` as `planTxSetHash` (C5 then applies under v1) and emits it in `TradeRegistered.planProofHash`.
-- **P3.** Cost: one extra PATTERN submission, 3,126,122 gas per transaction with the real verifier (Gas), plus about 60.6k registry gas in the lifecycle prototype. It stops a wallet whose own analysis of the planned split reports structuring from paying the first leg (`test_attack_legsSettleBeforeAnalysis`), and under v1 it stops the analysed set being chosen after the legs paid (`test_attack_analysedSetChosenAfterLegs`). It does not stop a prover who lies about amounts, since both the plan set and the closing set are prover-chosen under v1, and it does nothing about splitting across wallets.
+- **P3.** Cost: one extra PATTERN submission, 2,972,966 gas per transaction with the real verifier (Gas), plus about 60.6k registry gas in the lifecycle prototype. It stops a wallet whose own analysis of the planned split reports structuring from paying the first leg (`test_attack_legsSettleBeforeAnalysis`), and under v1 it stops the analysed set being chosen after the legs paid (`test_attack_analysedSetChosenAfterLegs`). It does not stop a prover who lies about amounts, since both the plan set and the closing set are prover-chosen under v1, and it does nothing about splitting across wallets.
 
 #### Leg chain (v2, REQUIRED target)
 
@@ -673,37 +683,39 @@ The client at xochi-sdk `81239c6` targets the ERC-8262 `38dd577` registry ABI an
 
 ### Trust boundaries
 
-| Requirement                                                                                        | Enforced by                                        | Status                                           |
-| -------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------ |
-| Per-asset `MIN_SPLIT_THRESHOLD`; no split for an asset without a row                               | SDK (`planSplit`)                                  | Not yet implemented (one value for all assets)   |
-| `maxSubTrades` in `[2, 16]`                                                                        | SDK (`planSplit`); registry rejects above 16 (R2)  | Registry shipped; SDK allows 100                 |
-| `minSubTradeSize > 0`, deterministic split, CSPRNG nonce                                           | SDK (`planSplit`)                                  | Shipped                                          |
-| Sequential proving                                                                                 | SDK (`proveBatch`)                                 | Shipped                                          |
-| N = 1 skips the registry                                                                           | Client; registry reverts `InvalidSubTradeCount`    | Shipped                                          |
-| Leg proofs are compliance variants; leg subject, jurisdiction, liveness, revocation, not predating | Registry                                           | Shipped                                          |
-| Closing proof type, subject, revocation, inputs hash, STRUCTURING, `settlement_root`, single use   | Registry                                           | Shipped                                          |
-| `expired`, `abandoned` never read `finalized` (L5)                                                 | Registry                                           | Shipped                                          |
-| `submitter == msg.sender`; proof freshness (1 h) and timestamp ratchet                             | Oracle                                             | Shipped                                          |
-| Leg type accepted by the jurisdiction (constraint 6)                                               | Oracle                                             | Shipped                                          |
-| `reporting_threshold` is a registered value                                                        | Oracle                                             | Shipped                                          |
-| PATTERN result matches the analyzed set                                                            | Circuit                                            | Shipped                                          |
-| Threshold table per jurisdiction (O1-O3)                                                           | Oracle, `REGISTRAR_ROLE` through Timelock          | Shipped                                          |
-| `tradeId` keyed by subject (R1); leg cap (R2); threshold copied (R3)                               | Registry                                           | Shipped                                          |
-| Open-trade limit (R4); lazy lapse block (R5)                                                       | Registry                                           | Not yet implemented                              |
-| Leg attestation single-use across trades (G1)                                                      | Registry                                           | Shipped                                          |
-| Legs frozen while an unresolved trade exists (G3, SHOULD)                                          | Registry                                           | Not yet implemented                              |
-| Closing proof after the last leg (C2), window to `createdAt` (C3), threshold (C4)                  | Registry; Oracle no-future and 90-day window rules | Shipped                                          |
-| No recorded leg revoked at finalize (C7)                                                           | Registry                                           | Shipped                                          |
-| No leg recorded while an L7 cause holds; governance-blocked trades close without proof (L7)        | Registry                                           | Shipped                                          |
-| A governance block is marked, extended and sealed (L8)                                             | Keepers (MUST); registry checks continuity         | Registry shipped; SDK keeper Not yet implemented |
-| `abandonTrade` with a closing proof (L2), `flagUnresolvedTrade` (L3), `flagged` (L5)               | Registry                                           | Not yet implemented                              |
-| Venue checks `isLegAuthorized` (L6, SHOULD)                                                        | Venue                                              | Not yet implemented                              |
-| Plan proof checks (P1, OPTIONAL)                                                                   | Registry                                           | Not yet implemented                              |
-| Analyzed set is exactly the committed legs (V2-V5)                                                 | Circuits and registry                              | Not yet implemented (v2)                         |
-| `aggregate_reportable` computed (V5) and recorded (V6)                                             | Circuit; registry                                  | Not yet implemented (v2)                         |
-| One split in flight per `(subject, jurisdictionId)` (SHOULD)                                       | Nothing; late legs revert in the Oracle            | -                                                |
-| Committed amount equals the transferred amount (V8)                                                | Nothing in this XIP; venue SHOULD                  | -                                                |
-| Conversion of a token amount into the reporting currency                                           | Nothing; needs a trusted price                     | -                                                |
+| Requirement                                                                                        | Enforced by                                                 | Status                                           |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------ |
+| Per-asset `MIN_SPLIT_THRESHOLD`; no split for an asset without a row                               | SDK (`planSplit`)                                           | Not yet implemented (one value for all assets)   |
+| `maxSubTrades` in `[2, 16]`                                                                        | SDK (`planSplit`); registry rejects above 16 (R2)           | Registry shipped; SDK allows 100                 |
+| `minSubTradeSize > 0`, deterministic split, CSPRNG nonce                                           | SDK (`planSplit`)                                           | Shipped                                          |
+| Sequential proving                                                                                 | SDK (`proveBatch`)                                          | Shipped                                          |
+| N = 1 skips the registry                                                                           | Client; registry reverts `InvalidSubTradeCount`             | Shipped                                          |
+| Leg proofs are compliance variants; leg subject, jurisdiction, liveness, revocation, not predating | Registry                                                    | Shipped                                          |
+| Closing proof type, subject, revocation, inputs hash, STRUCTURING, `settlement_root`, single use   | Registry                                                    | Shipped                                          |
+| `expired`, `abandoned` never read `finalized` (L5)                                                 | Registry                                                    | Shipped                                          |
+| `submitter == msg.sender`; proof freshness (1 h) and timestamp ratchet                             | Oracle                                                      | Shipped                                          |
+| Leg type accepted by the jurisdiction (constraint 6)                                               | Oracle                                                      | Shipped                                          |
+| `reporting_threshold` is a registered value                                                        | Oracle                                                      | Shipped                                          |
+| PATTERN result matches the analyzed set                                                            | Circuit                                                     | Shipped                                          |
+| Threshold table per jurisdiction (O1, O2)                                                          | Oracle, `REGISTRAR_ROLE` through Timelock                   | Shipped                                          |
+| Threshold at most `PATTERN_MAX_REPORTING_THRESHOLD` (O3)                                           | Governance (MUST); registry R3, `DeploymentConfig`, circuit | Shipped checks; not enforced by the Oracle       |
+| `tradeId` keyed by subject (R1); leg cap (R2); threshold copied (R3)                               | Registry                                                    | Shipped                                          |
+| Open-trade limit (R4); lazy lapse block (R5)                                                       | Registry                                                    | Not yet implemented                              |
+| Leg attestation single-use across trades (G1)                                                      | Registry                                                    | Shipped                                          |
+| Legs frozen while an unresolved trade exists (G3, SHOULD)                                          | Registry                                                    | Not yet implemented                              |
+| Closing proof after the last leg (C2), window to `createdAt` (C3), threshold (C4)                  | Registry; Oracle no-future and 90-day window rules          | Shipped                                          |
+| No recorded leg revoked at finalize (C7)                                                           | Registry                                                    | Shipped                                          |
+| No leg recorded while an L7 cause holds; governance-blocked trades close without proof (L7)        | Registry                                                    | Shipped                                          |
+| A governance block is marked, extended and sealed (L8)                                             | Keepers (MUST); registry checks continuity                  | Registry shipped; SDK keeper Not yet implemented |
+| Rotation re-base, cause 1 needs a proof, no lockout under a governance block (L9)                  | Registry                                                    | Not yet implemented                              |
+| `abandonTrade` with a closing proof (L2), `flagUnresolvedTrade` (L3), `flagged` (L5)               | Registry                                                    | Not yet implemented                              |
+| Venue checks `isLegAuthorized` (L6, SHOULD)                                                        | Venue                                                       | Not yet implemented                              |
+| Plan proof checks (P1, OPTIONAL)                                                                   | Registry                                                    | Not yet implemented                              |
+| Analyzed set is exactly the committed legs (V2-V5)                                                 | Circuits and registry                                       | Not yet implemented (v2)                         |
+| `aggregate_reportable` computed (V5) and recorded (V6)                                             | Circuit; registry                                           | Not yet implemented (v2)                         |
+| One split in flight per `(subject, jurisdictionId)` (SHOULD)                                       | Nothing; late legs revert in the Oracle                     | -                                                |
+| Committed amount equals the transferred amount (V8)                                                | Nothing in this XIP; venue SHOULD                           | -                                                |
+| Conversion of a token amount into the reporting currency                                           | Nothing; needs a trusted price                              | -                                                |
 
 Caller- and prover-supplied inputs, and what binds them:
 
@@ -763,7 +775,7 @@ If leg K fails, the user retries leg K or abandons the trade. `subTradeCount` is
 
 ### Why an abandon path, not a permanent block?
 
-Closing a trade with paid legs needs a proof whose window reaches back to `createdAt`, and the Oracle caps windows at 90 days. A rule that blocked the subject until the trade was resolved would become a permanent ban about 90 days after registration, for a subject who might only have suffered an outage. `abandonTrade` with a bound STRUCTURING proof keeps resolution open during `RESOLUTION_GRACE`; after it, anyone can flag the trade. Abandonment is not a confession: an abandon proof, like any PATTERN proof the Oracle accepts, asserts no structuring. The flag is permanent and public, which is the record the anti-structuring goal needs, and it releases the subject's registration block so the penalty is a public record, not lost access.
+Closing a trade with paid legs needs a proof whose window reaches back to `createdAt`, and the Oracle caps windows at 90 days. A rule that blocked the subject until the trade was resolved would become a permanent ban about 90 days after registration, for a subject who might only have suffered an outage. `abandonTrade` with a bound STRUCTURING proof keeps resolution open during `RESOLUTION_GRACE`; after it, anyone can flag the trade. Abandonment is not a confession: an abandon proof, like any PATTERN proof the Oracle accepts, asserts no structuring. The flag is permanent and public, which is the record the anti-structuring goal needs, and it releases the subject's registration block so the penalty is a public record, not lost access. A trade that governance keeps unprovable cannot be closed or flagged, so it does not block its subject at all (L9).
 
 ### Why the threshold table lives in the Oracle
 
@@ -928,7 +940,7 @@ Target (Not yet implemented), on the prototype branches `research/registry-harde
 | `test_attack_legsSettleBeforeAnalysis`       | Structured plan, first leg paid without any analysis       | P1 only (OPTIONAL)           | Refused only with `registerTradeWithPlan`                                |
 | `test_attack_analysedSetChosenAfterLegs`     | Closing set swapped after the legs paid                    | C5 (plan proof, v1); V5 (v2) | `PatternTxSetMismatch`; under v2 the proof cannot be made                |
 
-Target honest flows: `test_honest_resolveLapsedTrade`, `test_honest_lapsedEmptyTradeDoesNotBlock`, `test_honest_inFlightTradeResumesAfterResolve`. Not yet covered: `flagUnresolvedTrade` (refused at `expiresAt + RESOLUTION_GRACE`, accepted one second later, permanent flag, block released, `abandonTrade` refused afterwards). O1-O3, R3 and L7-L8 are covered in `test/SettlementRegistry.t.sol` at `78eab2c`.
+Target honest flows: `test_honest_resolveLapsedTrade`, `test_honest_lapsedEmptyTradeDoesNotBlock`, `test_honest_inFlightTradeResumesAfterResolve`. Not yet covered: `flagUnresolvedTrade` (refused at `expiresAt + RESOLUTION_GRACE`, accepted one second later, permanent flag, block released, `abandonTrade` refused afterwards) and L9 (a completed rotation finalizes at the new value; a revoked leg alone needs a closing proof; a trade under an unmarked cause 2 or 3 does not trigger R5). O1-O3, R3 and L7-L8 are covered in `test/SettlementRegistry.t.sol` at `78eab2c`.
 
 Leg chain (v2) circuit tests, `circuits/pattern/src/research.nr` on `research/circuit-binding`. Each attack MUST fail to prove: `test_attack_result_lie`, `test_attack_unrelated_amounts`, `test_attack_unit_rescale`, `test_attack_u64_truncation`, `test_attack_more_legs_than_capacity`, `test_attack_leg_omission`, `test_attack_fake_dilution`, `test_attack_real_dilution`, `test_attack_relabel_into_window`, `test_attack_fractional_truncation`. `test_attack_foreign_threshold` is refused by the prototype's compiled table; under this XIP it is refused by C4. Each honest case MUST prove: `test_honest_two_legs_clean`, `test_honest_sixteen_legs_clean`, `test_honest_structuring_reported`, `test_honest_large_split`, `test_honest_legs_over_two_days`, `test_honest_fractional_amounts`, `test_honest_hundred_legs_clean`. `test_honest_structuring_reported` has no on-chain path: the Oracle refuses `result = false` (`ProofResultNegative`).
 
@@ -945,6 +957,8 @@ Anti-structuring prototypes (research code, not production; each passes its own 
 - [`research/registry-hardening` `6fa31ca`](https://github.com/xochi-fi/ERC-8262/tree/6fa31ca6b730572d1cd8ae30fc5b2e18d57656bc): R1, R2, G1, C2, C3, a constructor threshold table, and a part-paid release variant ([#38](https://github.com/xochi-fi/ERC-8262/issues/38), now shipped at `78eab2c`).
 - [`research/lifecycle` `62b75af`](https://github.com/xochi-fi/ERC-8262/tree/62b75af8b4c329d9387b3946a3e7879288faa0af): open-trade table, lazy lapse, `abandonTrade`, `isLegAuthorized`, G3, and the plan proof ([#39](https://github.com/xochi-fi/ERC-8262/issues/39)).
 - [`research/circuit-binding` `c25d150`](https://github.com/xochi-fi/ERC-8262/tree/c25d1503e41ed4ce21fdb94df4c15a772e0b4794): the leg chain circuits and registry ([#40](https://github.com/xochi-fi/ERC-8262/issues/40)).
+
+Deployments: `deploySettlementRegistry` allows the registry only on test chains (84532, 11155111, 31337). `deployments/<chainId>.json` is the only official address source; a zero `SettlementRegistry` there means not deployed. The registry listed for 84532 and 11155111 at `78eab2c` (`0x215A7AF6423689fF08975c9Be1A6a87BE07c34e8`) is the `38dd577` registry on the v4 pair; the `78eab2c` registry needs a new Oracle and router (ERC-8262 `docs/DEPLOYMENT.md`). Anyone can CREATE2 the registry at its predicted address, so a predicted address proves nothing.
 
 The prototypes differ from this XIP where it chose differently: thresholds come from the Oracle table (O1), not a constructor or compiled table; lapsed trades are flagged (L3), not permanently blocking or released by count; the plan proof is OPTIONAL (P1).
 
@@ -970,7 +984,7 @@ The `38dd577` registry tracks duplicate legs per trade, so one compliance attest
 
 ### Partial settlement abandonment
 
-Shipped: a trade with M < N recorded legs stays open until `expiresAt`; anyone can then call `expireTrade`, which sets `expired`, and nothing stops the subject opening the next split. Under the target, a lapsed trade with a recorded leg blocks the subject's registrations (R5), and with G3 its live legs, until the subject abandons it with a STRUCTURING proof bound to the recorded legs (L2) or anyone flags it after `RESOLUTION_GRACE` (L3). Either outcome is public, and neither sets `finalized`.
+Shipped: a trade with M < N recorded legs stays open until `expiresAt`; anyone can then call `expireTrade`, which sets `expired`, and nothing stops the subject opening the next split. Under the target, a lapsed trade with a recorded leg blocks the subject's registrations (R5), and with G3 its live legs, unless L7 cause 2 or 3 holds (L9), until the subject abandons it with a STRUCTURING proof bound to the recorded legs (L2) or anyone flags it after `RESOLUTION_GRACE` (L3). Either outcome is public, and neither sets `finalized`.
 
 ### Oracle attestation overwrite
 
@@ -982,23 +996,31 @@ Each leg overwrites the subject's typed slot `(subject, jurisdictionId, proofTyp
 
 ### Governance blocks (L7, L8)
 
-Every guardian or registrar action that blocks PATTERN proofs or revokes the copied threshold stops legs on every open split in the affected scope and, if it spans a deadline, can let subjects close trades without analysis. The registry admits the proof-less abandon only for a block it observed continuously across the deadline (resume counters), but liveness depends on keepers: the L8 duties are normative and the L8 residuals stand. Governance SHOULD NOT revoke a threshold that open trades still carry, and SHOULD keep pauses that affect PATTERN short. A keeper that marks on a subject's behalf cannot hurt it: marking only extends the deadline (bounded by `MAX_TRADE_LIFETIME`) and records an observation the registry re-checks.
+Every guardian or registrar action that blocks PATTERN proofs or revokes the copied threshold stops legs on every open split in the affected scope and, if it spans a deadline, can let subjects close trades without analysis. The registry admits the proof-less abandon only for a block it observed continuously across the deadline (resume counters), but liveness depends on keepers: the L8 duties are normative and the L8 residuals stand. A keeper that marks on a subject's behalf cannot hurt it: marking only extends the deadline (bounded by `MAX_TRADE_LIFETIME`) and records an observation the registry re-checks.
+
+Queued revocations can be gamed (shipped). Timelock queues are public, and `revokeReportingThreshold` waits 6 hours. A subject who sees a revocation of jurisdiction j's value queued, with j re-pointed to another value, can register a split on j, pay every leg before it executes, and then abandon without a proof at once (completed rotation). A queued verifier-version revocation does the same for cause 1 on legs that version minted. Under v1 this gains nothing, as the proof is self-attested; under v2 it avoids `aggregate_reportable`. L9 closes both. Until it ships, governance:
+
+- SHOULD rotate by re-pointing the jurisdiction first (`registerReportingThreshold` with the new value leaves the old one registered), and SHOULD revoke the old value only once every trade that copied it is closed or lapsed with no leg (Definitions), at the earliest after the last such trade's `expiresAt`;
+- SHOULD NOT leave a jurisdiction without a registered value, and SHOULD keep pauses that affect PATTERN short;
+- SHOULD revoke a verifier version only for a soundness break.
+
+Consumers SHOULD count `TradeAbandonedUnprovable` per subject and cause next to `flaggedTradeCount`: a subject can try to get its own leg invalidated (for example by reporting its own provider key compromised) to close a trade proof-less under cause 1, which L9 also closes.
 
 ### Gas
 
-Measured at ERC-8262 `78eab2c` as whole-transaction gas: execution gas from `vm.lastCallGas()` under `forge test --isolate` (each call a separate transaction, cold state), plus 21,000 intrinsic, plus calldata at 4 gas per zero byte and 16 per non-zero byte. Oracle calls use the real UltraHonk fixtures (`test/Integration.t.sol`, `test/GasBenchmark.t.sol`); registry calls use the `test/SettlementRegistry.t.sol` fixtures against a real Oracle and router.
+Measured at ERC-8262 `78eab2c` as `gasTotalUsed` from `vm.lastCallGas()` under `forge test --isolate` (each call a separate transaction, cold state), which already includes the 21,000 intrinsic and calldata gas. Oracle calls use the real UltraHonk fixtures (`test/Integration.t.sol`, `test/GasBenchmark.t.sol`); registry calls use the `test/SettlementRegistry.t.sol` fixtures against a real Oracle and router.
 
-| Call                                   | Gas                                                                       |
-| -------------------------------------- | ------------------------------------------------------------------------- |
-| `submitCompliance`, 0x01 / 0x07 / 0x09 | 3,383,964 / 3,470,074 / 3,634,995 (0x09: 2 of 5 signer slots)             |
-| `submitCompliance`, PATTERN            | 3,126,122                                                                 |
-| `registerTrade`                        | 166,375                                                                   |
-| `recordSubSettlement`                  | 179,468 leg 1; 237,092 leg 2 (205,754 legs 3 onwards; 210,384 leg 2 of 2) |
-| `finalizeTrade`                        | 144,811 at N = 2, 302,386 at N = 16 (about 122,300 + 11,260 per leg)      |
-| `markBlocked` first / repeat / seal    | 123,177 / 106,047 / 106,273                                               |
-| `abandonTrade` (sealed, no proof)      | 97,433                                                                    |
+| Call                                   | Gas                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------- |
+| `submitCompliance`, 0x01 / 0x07 / 0x09 | 3,230,404 / 3,309,014 / 3,460,671 (0x09: 2 of 5 signer slots)                         |
+| `submitCompliance`, PATTERN            | 2,972,966                                                                             |
+| `registerTrade`                        | 144,891                                                                               |
+| `recordSubSettlement`                  | 157,252 leg 1; 214,864 leg 2 (183,526 legs 3 onwards; 188,156 leg 2 of 2)             |
+| `finalizeTrade`                        | 120,675 at N = 2, 154,451 at N = 5, 278,274 at N = 16 (about 98,160 + 11,257 per leg) |
+| `markBlocked` first / repeat / seal    | 101,601 / 84,471 / 84,697                                                             |
+| `abandonTrade` (sealed, no proof)      | 75,461                                                                                |
 
-Leg 2 of a trade with more than 2 legs writes the leg revocation cache, after which leg `k` does not re-scan legs `0..k-1` unless a revocation counter moved; a moved counter costs a cold `isAttestationRevoked` call per recorded leg. Registry calls total 701,038 gas for 2 legs and 3,765,877 for 16. A 16-leg 0x01 trade costs about 54.1M gas in leg submissions (16 transactions, or 2 `submitComplianceBatch` calls; 10 batched proofs are about 24.0M, `test_gas_batch_atMaxSize_fitsBlockGasTarget`), plus the registry calls and a PATTERN submission. The cost falls on the subject, not on other users. A plan proof adds a PATTERN submission and about 60.6k registry gas (lifecycle prototype). v2 adds about 4.3k gas per leg submission (prototype).
+`registerTrade` costs about 360 more with an all-non-zero `tradeRef`, and `markBlocked` varies with the trade's setup. Leg 2 of a trade with more than 2 legs writes the leg revocation cache, after which leg `k` does not re-scan legs `0..k-1` unless a revocation counter moved; a moved counter, from any `invalidateAttestation` or verifier-version revocation on any subject, costs a cold `isAttestationRevoked` call per recorded leg. Registry calls total 610,974 gas for 2 legs and 3,364,633 for 16. A 16-leg 0x01 trade costs about 51.7M gas in leg submissions, plus the registry calls and a PATTERN submission. For 10 proofs, `test_gas_batch_atMaxSize_fitsBlockGasTarget` measures about 24.0M, but for the router's `verifyProofBatch` only; a 10-entry `submitComplianceBatch` adds the Oracle's per-entry storage, replay and ratchet writes and is not measured. The cost falls on the subject, not on other users. A plan proof adds a PATTERN submission and about 60.6k registry gas (lifecycle prototype). v2 adds about 4.3k gas per leg submission (prototype).
 
 ### Structuring risk
 
@@ -1012,7 +1034,7 @@ Under these rules, a registered split closes only with a STRUCTURING proof bound
 6. **Unsplit and unregistered trades.** Trades at or below `splitThreshold`, and legs a venue executes without the registry, are not checked. `isLegAuthorized` helps only at venues that call it.
 7. **Separate trades.** Each trade is analyzed alone, so several trades each below the threshold pass. That needs history across a subject's trades.
 8. **Jurisdiction choice.** The subject picks `jurisdictionId`, so the most lenient supported threshold applies. That needs a jurisdiction credential bound to the subject.
-9. **Abandonment and flag rate.** A subject can close part-paid trades with `abandonTrade`, or let up to `MAX_OPEN_TRADES` trades lapse and be flagged every 37 days. Each outcome is public (`TradeAbandoned`, `TradeAbandonedUnprovable`, `TradeFlaggedUnresolved`, `flaggedTradeCount`), not prevented. An abandon proof asserts no structuring, so abandonment discloses nothing. Under L7, a trade whose leg a guardian revoked, or that a governance block held across its deadline, closes without any proof and is not flagged.
+9. **Abandonment and flag rate.** A subject can close part-paid trades with `abandonTrade`, or let up to `MAX_OPEN_TRADES` trades lapse and be flagged every 37 days. Each outcome is public (`TradeAbandoned`, `TradeAbandonedUnprovable`, `TradeFlaggedUnresolved`, `flaggedTradeCount`), not prevented. An abandon proof asserts no structuring, so abandonment discloses nothing. Under L7, a trade whose leg a guardian revoked, or that a governance block held across its deadline, closes without any proof and is not flagged; L9 requires a proof for a revoked leg alone.
 10. **Analysis after payment.** The closing analysis runs after the legs pay unless the OPTIONAL plan proof is used, and under v1 that proof analyzes a prover-chosen set.
 
 ### Information leakage from split count
@@ -1049,11 +1071,11 @@ Under the target, R4 and R5 add per-subject contention in the registry: one subj
 
 ### Oracle threshold change mid-trade
 
-The threshold is copied at registration (R3), so a later `registerReportingThreshold(jurisdictionId, threshold)` affects only later trades. If governance revokes the copied value while a trade is open, every PATTERN proof at it fails Oracle validation (`InvalidReportingThreshold`) and no leg records (`TradeUnprovable(tradeId, 2)`). Once the jurisdiction points at another registered value (a completed rotation), the subject abandons without a proof at once; otherwise keepers mark the trade (L8), and the subject finishes if the value is re-registered before the extended `expiresAt`, or abandons after it if the block held. The trade is not flagged while a cause holds. Governance SHOULD NOT revoke a threshold that open trades still carry.
+The threshold is copied at registration (R3), so a later `registerReportingThreshold(jurisdictionId, threshold)` affects only later trades. If governance revokes the copied value while a trade is open, every PATTERN proof at it fails Oracle validation (`InvalidReportingThreshold`) and no leg records (`TradeUnprovable(tradeId, 2)`). Once the jurisdiction points at another registered value (a completed rotation), the subject abandons without a proof at once (under L9 it instead finishes at the new value); otherwise keepers mark the trade (L8), and the subject finishes if the value is re-registered before the extended `expiresAt`, or abandons after it if the block held. The trade is not flagged while a cause holds. Governance SHOULD NOT revoke a threshold that open trades still carry.
 
 ### Lapse with paid legs
 
-If the subject misses `expiresAt` (outage, lost key), the trade blocks the subject's registrations (R5). The subject resolves it with `abandonTrade` and a STRUCTURING proof bound to the recorded legs, any time before `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. After that, anyone flags it; the flag is permanent and the block is released. A lost key leaves the trade to be flagged.
+If the subject misses `expiresAt` (outage, lost key), the trade blocks the subject's registrations (R5). The subject resolves it with `abandonTrade` and a STRUCTURING proof bound to the recorded legs, any time before `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. After that, anyone flags it; the flag is permanent and the block is released. A lost key leaves the trade to be flagged. While a governance block (cause 2 or 3) holds, the trade neither blocks nor can be flagged (L9).
 
 ### Sequential leg proving (v2)
 
@@ -1066,7 +1088,7 @@ Each v2 leg proof extends the previous leg's link, so legs are proved and record
 - 2026-11-12: Re-merged as `XIPS/xip-1.md`, Draft -> Review, PR #4. Text unchanged from PR #1, so it predated the ERC-8262 audit fixes H-1, H-2 and M-1 in the shipped code.
 - 2026-12-08: Review, amended in place: resynced to shipped ERC-8262 `38dd577` and xochi-sdk `81239c6` after a three-reviewer audit; `discussions-to` moved to #6; `requires: 0` removed. PR #9.
 - 2026-12-08: Review, amended in place: added the anti-structuring target design as normative and Not yet implemented (Oracle threshold table, registry and lifecycle rules with an abandon-and-flag path, finalize-time leg revocation check, OPTIONAL plan proof, REQUIRED v2 leg chain); tracked in ERC-8262 #37. PR #9.
-- 2026-12-14: Review, amended in place: resynced to ERC-8262 `78eab2c` (#73 and #76 merged). O1-O3, R1-R3, G1, G2, C1-C4, C7 and the L7 proof-less abandon are shipped; L7 rewritten (transient causes, resume counters, `canAbandon`, seal) and L8 added (`markBlocked`, normative keeper duties and residuals); `MAX_SUB_TRADES = 16` with a MUST cap for split planners; gas recomputed as whole-transaction gas. PR #10.
+- 2026-12-14: Review, amended in place: resynced to ERC-8262 `78eab2c` (#73 and #76 merged). O1, O2, R1-R3, G1, G2, C1-C4, C7 and the L7 proof-less abandon are shipped; L7 rewritten (transient causes, resume counters, `canAbandon`, seal) and L8 added (`markBlocked`, normative keeper duties and residuals); target L9 added (rotation re-base, cause 1 needs a proof, no lockout under a governance block); `MAX_SUB_TRADES = 16` with a MUST cap for split planners; gas re-measured at `78eab2c`. PR #10.
 
 ## Copyright
 

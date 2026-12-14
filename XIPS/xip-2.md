@@ -20,7 +20,7 @@ XIP-1's `SplitConfig` controls how many legs a trade splits into. It does not co
 
 1. **Venue selection.** Xochi has three settlement paths: public (L1 transfer), stealth (ERC-5564 on L1), and shielded (Aztec L2). XIP-1 treats every leg the same. Shielded legs hide the amounts and recipients a public leg exposes; stealth hides only the recipient's identity (Privacy Model).
 2. **Pacing.** A caller may spread legs over a window, for example to limit price impact. This gives no unlinkability while the registry is used, because every leg's Oracle and registry calls name the subject, and it lengthens the time searchers have to trade against the announced flow (Security Considerations).
-3. **Execution cost.** Every leg carries an Oracle compliance submission (about 3.4M gas) and a registry call, and each leg can slip. Callers need a whole-trade gas budget and a bound on total price deviation, not only per-leg checks.
+3. **Execution cost.** Every leg carries an Oracle compliance submission (about 3.2M gas) and a registry call, and each leg can slip. Callers need a whole-trade gas budget and a bound on total price deviation, not only per-leg checks.
 
 ## Specification
 
@@ -133,14 +133,14 @@ Overhead defaults (Not yet implemented as `DEFAULT_OVERHEAD_GAS`; callers MUST b
 
 | Field                 | Default                                              | Source (ERC-8262 `78eab2c`)                                                                                |
 | --------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `submitCompliance`    | 3,384,000 (0x01), 3,471,000 (0x07), 3,635,000 (0x09) | `Integration.t.sol` real UltraHonk fixtures: 3,383,964, 3,470,074, 3,634,995 (0x09: 2 of 5 signer slots)   |
-| `recordSubSettlement` | 208,000                                              | Mean per leg, highest at N = 3 (207,438); 179,468 leg 1, 237,092 leg 2, 205,754 later legs (XIP-1 Gas)     |
-| `registerTrade`       | 167,000                                              | 166,375                                                                                                    |
-| `submitPattern`       | 3,127,000                                            | `GasBenchmark.t.sol` PATTERN fixture: 3,126,122                                                            |
-| `finalizeTradeBase`   | 123,000                                              | 144,811 at N = 2, 302,386 at N = 16, linear in N                                                           |
-| `finalizeTradePerLeg` | 11,300                                               | about 11,259 per leg: a cold read of each leg's `proofHash` and its `isAttestationRevoked` call (XIP-1 C7) |
+| `submitCompliance`    | 3,231,000 (0x01), 3,310,000 (0x07), 3,461,000 (0x09) | `Integration.t.sol` real UltraHonk fixtures: 3,230,404, 3,309,014, 3,460,671 (0x09: 2 of 5 signer slots)   |
+| `recordSubSettlement` | 186,000                                              | Mean per leg, highest at N = 3 (185,214); 157,252 leg 1, 214,864 leg 2, 183,526 later legs (XIP-1 Gas)     |
+| `registerTrade`       | 145,000                                              | 144,891                                                                                                    |
+| `submitPattern`       | 2,973,000                                            | `GasBenchmark.t.sol` PATTERN fixture: 2,972,966                                                            |
+| `finalizeTradeBase`   | 99,000                                               | 120,675 at N = 2, 278,274 at N = 16, linear in N: 120,675 - 2 \* 11,257 = 98,161                           |
+| `finalizeTradePerLeg` | 11,300                                               | about 11,257 per leg: a cold read of each leg's `proofHash` and its `isAttestationRevoked` call (XIP-1 C7) |
 
-Each default is whole-transaction gas, rounded up to the next 1,000 (per leg: 100): execution gas from `vm.lastCallGas()` under `forge test --isolate` (each call its own transaction, cold state), plus 21,000 intrinsic, plus calldata at 4 gas per zero and 16 per non-zero byte. Registry calls use the `SettlementRegistry.t.sol` fixtures against a real Oracle and router. `submitCompliance` uses the figure for `legProofType`; a subject's first submission writes fresh slots, so later legs cost less. The overhead excludes `markBlocked` and a proof-less `abandonTrade` (XIP-1 Gas), which a trade needs only under a governance block. With these defaults `overhead(N) = 3,417,000 + 3,603,300 * N` for 0x01, `3,417,000 + 3,690,300 * N` for 0x07 and `3,417,000 + 3,854,300 * N` for 0x09.
+Each default is whole-transaction gas, rounded up to the next 1,000 (per leg: 100): `gasTotalUsed` from `vm.lastCallGas()` under `forge test --isolate` (each call its own transaction, cold state), which already includes the 21,000 intrinsic and calldata gas. Registry calls use the `SettlementRegistry.t.sol` fixtures against a real Oracle and router. `submitCompliance` uses the figure for `legProofType`; a subject's first submission writes fresh slots, so later legs cost less. `recordSubSettlement` assumes no revocation counter moves during the trade: an `invalidateAttestation` or verifier-version revocation, on any subject, between two legs makes the next leg re-check every earlier leg with a cold `isAttestationRevoked` call (XIP-1 Gas), and the N = 3 default has only 2,358 gas of margin. Callers who need a hard bound SHOULD add per-leg headroom through `overheadGas`. The overhead excludes `markBlocked` and a proof-less `abandonTrade` (XIP-1 Gas), which a trade needs only under a governance block. With these defaults `overhead(N) = 3,217,000 + 3,428,300 * N` for 0x01, `3,217,000 + 3,507,300 * N` for 0x07 and `3,217,000 + 3,658,300 * N` for 0x09.
 
 Venue gas defaults, shipped as `DEFAULT_GAS_ESTIMATES` (`venue-router.ts`):
 
@@ -150,7 +150,7 @@ Venue gas defaults, shipped as `DEFAULT_GAS_ESTIMATES` (`venue-router.ts`):
 | stealth  | 150,000     |
 | shielded | 400,000     |
 
-These are unmeasured reference values for the venue settlement transaction only. Callers SHOULD pass current estimates in `VenueConstraints.gasEstimates`. At N = 5 with 0x01 the overhead is 21,433,500 gas; venue choice moves the total by at most 5 \* 335,000 = 1,675,000.
+These are unmeasured reference values for the venue settlement transaction only. Callers SHOULD pass current estimates in `VenueConstraints.gasEstimates`. At N = 5 with 0x01 the overhead is 20,358,500 gas; venue choice moves the total by at most 5 \* 335,000 = 1,675,000.
 
 ### Privacy Model
 
@@ -320,7 +320,7 @@ async function provePlan(
 **Under the XIP-1 target** (Not yet implemented; ERC-8262 #39):
 
 - Pre-leg checks (rule 7) MUST also require `isLegAuthorized(tradeId, i)` (XIP-1 L6).
-- Abort with a recorded leg MUST call `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` with a STRUCTURING proof bound to the recorded legs (XIP-1 L2) before `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. Otherwise the trade blocks the subject (R5, G3) and is then publicly flagged (L3). With no leg recorded the caller MAY abandon or let the trade lapse.
+- Abort with a recorded leg MUST call `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` with a STRUCTURING proof bound to the recorded legs (XIP-1 L2) before `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. Otherwise the trade blocks the subject (R5, G3) and is then publicly flagged (L3), unless an XIP-1 L7 cause 2 or 3 holds (L9). With no leg recorded the caller MAY abandon or let the trade lapse.
 
 ### SDK exports
 
@@ -439,7 +439,7 @@ The earlier title was "Adaptive Settlement Controls". Nothing in the shipped cod
 
 ## Test Cases
 
-Amounts are in wei. `D = DEFAULT_GAS_ESTIMATES`; overheads use the default overhead table, `overhead(5) = 21,433,500` (EU, `jurisdictionId = 0`, `legProofType = 0x01`). Unless stated, `totalAmount = 450e18 + 3`, default `SplitConfig` (`splitThreshold = 100e18`), so `planSplit` gives N = 5 with amounts `[90e18, 90e18, 90e18, 90e18, 90e18 + 3]` and leg 4 is the largest.
+Amounts are in wei. `D = DEFAULT_GAS_ESTIMATES`; overheads use the default overhead table, `overhead(5) = 20,358,500` (EU, `jurisdictionId = 0`, `legProofType = 0x01`). Unless stated, `totalAmount = 450e18 + 3`, default `SplitConfig` (`splitThreshold = 100e18`), so `planSplit` gives N = 5 with amounts `[90e18, 90e18, 90e18, 90e18, 90e18 + 3]` and leg 4 is the largest.
 
 ### Venue routing
 
@@ -454,19 +454,19 @@ R3  score=20, venuePreference=[shielded]
     -> throw: no qualifying venue                           (shipped: same)
 
 R4  score=60, venuePreference=[shielded, public], gasEstimates=D
-    maxGasUnits = 21,433,500 + 900,000 = 22,333,500 -> venueBudget = 900,000
+    maxGasUnits = 20,358,500 + 900,000 = 21,258,500 -> venueBudget = 900,000
     -> leg 4 shielded, legs 0-3 public; venue gas 400,000 + 4*65,000 = 660,000
-       total estimate 22,093,500
+       total estimate 21,018,500
     (shipped, assignVenues(legs, [shielded, public], {60, D}, 900_000n):
        legs 4 and 0 shielded, leg 1 public spend 865,000; leg 2 throws)
 
-R5  as R4 with maxGasUnits = 21,433,500 + 325,000 = 21,758,500
+R5  as R4 with maxGasUnits = 20,358,500 + 325,000 = 20,683,500
     -> all 5 public (5 * 65,000 = 325,000 fits exactly)
 
-R6  as R4 with maxGasUnits = 21,433,500 + 324,999 = 21,758,499
+R6  as R4 with maxGasUnits = 20,358,500 + 324,999 = 20,683,499
     -> throw: budget insufficient (5 * 65,000 > 324,999)
 
-R7  as R4 with maxGasUnits = 21,433,499 (below overhead)
+R7  as R4 with maxGasUnits = 20,358,499 (below overhead)
     -> throw: budget insufficient
 ```
 
@@ -506,14 +506,14 @@ leg 2 quote    267,499,999,999 -> cumulative 13,500,000,000 <= 13,500,000,000
 ```
 totalAmount = 100e18 (== splitThreshold) -> N = 1, one leg of 100e18
 -> caller does not call registerTrade (it would revert InvalidSubTradeCount(1))
--> gas estimate: 3,384,000 + venue gas
+-> gas estimate: 3,231,000 + venue gas
 ```
 
 ### Plan validation
 
 ```
 P1  jurisdictionId = 1 (US), legProofType = 0x01 -> throw: jurisdiction refuses 0x01
-P2  jurisdictionId = 1 (US), legProofType unset -> 0x09; overhead(5) = 3,417,000 + 5 * 3,854,300 = 22,688,500
+P2  jurisdictionId = 1 (US), legProofType unset -> 0x09; overhead(5) = 3,217,000 + 5 * 3,658,300 = 21,508,500
 P3  settlementRegistry = zero address, N = 5    -> throw: no registry
 P4  config.maxGasBudget = 1,000,000             -> throw: renamed to maxGasUnits
 ```
@@ -524,7 +524,7 @@ P4  config.maxGasBudget = 1,000,000             -> throw: renamed to maxGasUnits
 1. Alice: totalAmount = 450e18 + 3, score = 60, venuePreference = [shielded, stealth],
    maxGasUnits = 0, diffusionWindow = 600, diffusionWindow <= 601,200
 2. planSplit: N = 5, amounts as above
-3. assignVenues: all 5 shielded; gas estimate 21,433,500 + 5 * 400,000 = 23,433,500
+3. assignVenues: all 5 shielded; gas estimate 20,358,500 + 5 * 400,000 = 22,358,500
 4. scheduleDiffusion: slack = 552; lo = [0, 122, 244, 367, 489], hi = [110, 232, 355, 477, 599]
 5. tradeId = registerTrade(tradeRef, jurisdictionId, 5)
 6. For i = 0..4 at targetTimestamp_i: re-check score, budget, slippage, deviation;
@@ -616,7 +616,7 @@ In US, SG and UAE only 0x09 legs are accepted (XIP-1 Oracle constraint 6). `plan
 
 - 2026-11-12: Merged as Draft (#2).
 - 2026-12-08: Resynced to shipped xochi-sdk, ERC-8262 and xochi on review; type Protocol -> Interface; retitled from "Adaptive Settlement Controls"; `discussions-to` fixed to #7; status stays Draft. PR #9.
-- 2026-12-14: Resynced to ERC-8262 `78eab2c`: `registerTrade(tradeRef, ...)`, 16-leg cap, governance-block rule 9 (XIP-1 L8 keeper duties), overhead table and test vectors recomputed as whole-transaction gas (the Oracle figures before omitted intrinsic and calldata gas). PR #10.
+- 2026-12-14: Resynced to ERC-8262 `78eab2c`: `registerTrade(tradeRef, ...)`, 16-leg cap, governance-block rule 9 (XIP-1 L8 keeper duties), overhead table and test vectors re-measured at `78eab2c`. PR #10.
 
 ## Copyright
 
