@@ -11,7 +11,7 @@ created: 2026-04-15
 
 ## Abstract
 
-This XIP splits a large trade into sub-settlements. Each sub-settlement has its own ZK compliance proof, and all of them are linked by a shared trade identifier. The shipped design adds a standalone `SettlementRegistry` contract and SDK-side planning and proving without modifying the ERC-8262 Oracle or Verifier: [ERC-8262](https://github.com/xochi-fi/ERC-8262) for the contract and [xochi-sdk](https://github.com/xochi-fi/xochi-sdk) for the SDK (see Reference Implementation). The registry is optional and unaudited, deployable on test chains only. This XIP also specifies the anti-structuring design that the shipped code does not yet implement: registry and lifecycle rules, a per-jurisdiction reporting threshold table in the Oracle, and (v2, an ERC-8262 amendment and full redeploy) compliance and pattern circuits that bind the structuring analysis to each leg's committed amount.
+This XIP splits a large trade into sub-settlements. Each sub-settlement has its own ZK compliance proof, and all of them are linked by a shared trade identifier. The shipped design adds a standalone `SettlementRegistry` contract, a per-jurisdiction reporting threshold table and monotonic resume and revocation counters in the ERC-8262 Oracle and Verifier router, and SDK-side planning and proving: [ERC-8262](https://github.com/xochi-fi/ERC-8262) for the contracts and [xochi-sdk](https://github.com/xochi-fi/xochi-sdk) for the SDK (see Reference Implementation). The registry is optional and unaudited, deployable on test chains only. This XIP also specifies the anti-structuring design. Its registration, leg and closing rules and its governance-block abandon ship at ERC-8262 `78eab2c`; the lapsed-trade lifecycle, an OPTIONAL plan proof and (v2, an ERC-8262 amendment and full redeploy) compliance and pattern circuits that bind the structuring analysis to each leg's committed amount are Not yet implemented.
 
 ## Motivation
 
@@ -64,7 +64,7 @@ Layer 2 (Oracle):   submitComplianceBatch -- shipped batch submission, OPTIONAL 
 Anti-structuring:   Oracle threshold table, registry and lifecycle rules, leg chain (v2)
 ```
 
-Layers 0 and 1 are normative. Layer 2 is an existing Oracle function; using it is OPTIONAL. The Anti-structuring section is normative and Not yet implemented; each rule names its enforcement point and tracking issue.
+Layers 0 and 1 are normative. Layer 2 is an existing Oracle function; using it is OPTIONAL. The Anti-structuring section is normative; each rule names its status, enforcement point and tracking issue.
 
 ### Layer 0: Split planning
 
@@ -75,7 +75,7 @@ Layers 0 and 1 are normative. Layer 2 is an existing Oracle function; using it i
 ```typescript
 interface SplitConfig {
   splitThreshold: bigint; // trades above this amount are split
-  maxSubTrades: number; // upper bound on legs, in [2, 100]
+  maxSubTrades: number; // upper bound on legs, in [2, 16]
   minSubTradeSize: bigint; // lower bound on the base leg amount, > 0
 }
 
@@ -101,7 +101,7 @@ function planSplit(
 
 Algorithm. Implementations MUST produce exactly this output:
 
-1. Merge `config` over the defaults. Reject (throw) if `splitThreshold < MIN_SPLIT_THRESHOLD`, if `maxSubTrades` is outside `[2, 100]`, if `minSubTradeSize <= 0`, or if `totalAmount <= 0`.
+1. Merge `config` over the defaults. Reject (throw) if `splitThreshold < MIN_SPLIT_THRESHOLD`, if `maxSubTrades` is outside `[2, MAX_SUB_TRADES]` (`[2, 16]`), if `minSubTradeSize <= 0`, or if `totalAmount <= 0`.
 2. Draw a 32-byte `nonce` from a CSPRNG (shipped: `crypto.getRandomValues`). Implementations MUST NOT derive it from `Date.now()` or other low-entropy sources. Set `tradeId = keccak256(abi.encodePacked(uint256 totalAmount, uint8 jurisdictionId, bytes32 nonce, address submitter))`.
 3. If `totalAmount <= splitThreshold`, return one leg of `totalAmount` (N = 1).
 4. `n = ceil(totalAmount / splitThreshold)`, clamped to `[2, maxSubTrades]`.
@@ -115,7 +115,7 @@ Default parameters (`DEFAULT_SPLIT_CONFIG`):
 | Parameter         | Default             | Constraint (SDK-enforced)        |
 | ----------------- | ------------------- | -------------------------------- |
 | `splitThreshold`  | `100 * 10^18` (wei) | MUST be `>= MIN_SPLIT_THRESHOLD` |
-| `maxSubTrades`    | `10`                | MUST be in `[2, 100]`            |
+| `maxSubTrades`    | `10`                | MUST be in `[2, 16]`             |
 | `minSubTradeSize` | `1 * 10^18` (wei)   | MUST be `> 0`                    |
 
 The default `maxSubTrades` equals the Oracle's `MAX_BATCH_SIZE`, so a default plan fits one `submitComplianceBatch` call.
@@ -138,7 +138,7 @@ Implementations MUST NOT split a trade in an asset with no row in this table. No
 
 #### Leg cap and amount units
 
-- **Leg cap.** The shipped `pattern` circuit analyzes at most `MAX_TRANSACTIONS = 16` transactions (ERC-8262 `circuits/shared/src/constants.nr`). Until the v2 leg chain ships, `maxSubTrades` MUST NOT exceed `MAX_SUB_TRADES`, which MUST equal the deployed circuit's `MAX_TRANSACTIONS` (rule R2). Not yet implemented: `planSplit` accepts up to 100 and the shipped registry accepts up to 100. A trade larger than 16 legs is split into several registered trades.
+- **Leg cap.** `MAX_SUB_TRADES = 16`, the shipped `pattern` circuit's `MAX_TRANSACTIONS` (ERC-8262 `circuits/shared/src/constants.nr`). Split planners MUST cap `maxSubTrades` at 16; the registry reverts `InvalidSubTradeCount` above it (rule R2, shipped). Not yet implemented: `planSplit` accepts up to 100 (xochi-sdk `81239c6`). A trade larger than 16 legs is split into several registered trades.
 - **Amount units (v1).** The shipped circuit takes `amounts: [u64; 16]` and a `u64` `reporting_threshold` capped at `MAX_REPORTING_THRESHOLD = 204962515653461695`, so neither wei nor 18-decimal base units fit. Under v1 the circuit's amounts and the jurisdiction threshold are whole units of the jurisdiction's reporting currency (rule O3), and converting a leg's base-unit amount into them is the prover's choice. The SDK's `PatternInput.amounts` is `number[]`, exact only up to `2^53 - 1`. The v2 leg chain replaces this with committed `u128` 18-decimal base units (rule V7).
 
 #### proveBatch
@@ -192,7 +192,7 @@ Consequences for clients:
 
 ### Layer 1: SettlementRegistry
 
-A standalone contract that links leg proofs to a trade identifier. As shipped, the Oracle and Verifier are not modified.
+A standalone contract that links leg proofs to a trade identifier. It reads the Oracle's per-jurisdiction threshold table (O1) and the Oracle's and router's counters; it does not write to either.
 
 #### Deployment
 
@@ -202,59 +202,45 @@ The registry is immutable: no owner, no pause, no upgrade path. The Oracle addre
 constructor(address oracle_); // reverts ZeroAddress() if oracle_ == address(0)
 ```
 
-`oracle_` MUST be a deployed `ERC8262Oracle`. The registry calls `isAttestationRevoked`, which is on `ERC8262Oracle` but not on `IERC8262Oracle`. The target keeps the dependency typed as `ERC8262Oracle`: moving the function onto the interface would change its `interfaceId` (`0x7eaed86a`). The address is exposed as `oracle()`.
+`oracle_` MUST be a deployed `ERC8262Oracle` whose router (`verifier()`, immutable) is an `ERC8262Verifier` from the same release. The constructor reads `resumeCount` and `invalidationCount` on the Oracle and `resumeCount` and `revocationCount` on the router, and reverts against a pair without them (anything before ERC-8262 `78eab2c`, such as the v4 testnet pair). The registry also calls `isAttestationRevoked`, `jurisdictionReportingThreshold`, `isValidReportingThreshold`, `paused`, `isProofTypePaused` and the router's `resolveVerifier`. These are on `ERC8262Oracle` and `ERC8262Verifier` but not on `IERC8262Oracle`, whose `interfaceId` (`0x7eaed86a`) stays unchanged. The address is exposed as `oracle()`.
 
-The registry is optional. It is outside ERC-8262's audit scope and MUST NOT be used on a chain before its audit (ERC-8262 `docs/audit/scope.md`). `deploySettlementRegistry` allows it only on test chains (84532, 11155111, 31337). `deployments/<chainId>.json` is the only official address source, and a zero `SettlementRegistry` there means not deployed. Anyone can CREATE2 the registry at its predicted address, so clients MUST NOT derive the address. Without a registry, N >= 2 cannot execute.
+The registry is optional. It is outside ERC-8262's audit scope and MUST NOT be used on a chain before its audit (ERC-8262 `docs/audit/scope.md`). `deploySettlementRegistry` allows it only on test chains (84532, 11155111, 31337). `deployments/<chainId>.json` is the only official address source, and a zero `SettlementRegistry` there means not deployed. The registry listed for 84532 and 11155111 at `78eab2c` (`0x215A7AF6423689fF08975c9Be1A6a87BE07c34e8`) is the `38dd577` registry on the v4 pair; the `78eab2c` registry needs a new Oracle and router (ERC-8262 `docs/DEPLOYMENT.md`). Anyone can CREATE2 the registry at its predicted address, so clients MUST NOT derive the address. Without a registry, N >= 2 cannot execute.
 
 #### Interface
 
-Copied from ERC-8262 `src/interfaces/ISettlementRegistry.sol` (imports `IERC8262Oracle`). Implementations MUST match this ABI.
+ERC-8262 `src/interfaces/ISettlementRegistry.sol` at `78eab2c`, NatSpec omitted (imports `IERC8262Oracle`). Implementations MUST match this ABI. Behaviour is specified below and in Anti-structuring.
 
 ```solidity
 interface ISettlementRegistry {
-    /// @notice A registered trade awaiting sub-settlement completion
-    /// @dev pending -> finalized (`finalizeTrade`) or pending -> expired (`expireTrade`);
-    ///      terminal flags are mutually exclusive.
     struct Settlement {
-        bytes32 tradeId;
+        bytes32 tradeId; // computeTradeId(subject, tradeRef)
         address subject; // address that registered the trade
         uint8 jurisdictionId;
         uint8 subTradeCount; // total sub-trades expected
         uint8 settledCount; // sub-trades settled so far
         uint256 createdAt;
-        uint256 expiresAt;
+        uint256 expiresAt; // createdAt + 7 days; markBlocked moves it later (L8)
         bool finalized; // true only after a successful finalizeTrade
-        bool expired; // true only after expireTrade closed the trade unfinalized
+        bool expired; // true only after expireTrade
+        uint64 lastSettledAt; // block time of the latest recorded leg, 0 before any
+        uint64 reportingThreshold; // the Oracle's jurisdiction threshold, copied at registration
+        bool abandoned; // true only after a successful abandonTrade
     }
 
-    /// @notice A single sub-settlement linked to a compliance proof
     struct SubSettlement {
         uint8 index; // sub-trade index within the trade
         bytes32 proofHash; // proof hash from the oracle
         uint256 settledAt; // block.timestamp when recorded
     }
 
-    // -------------------------------------------------------------------------
-    // Events
-    // -------------------------------------------------------------------------
-
-    /// @notice Emitted when a new trade is registered
     event TradeRegistered(
         bytes32 indexed tradeId, address indexed subject, uint8 indexed jurisdictionId, uint8 subTradeCount
     );
-
-    /// @notice Emitted when a sub-settlement is recorded against a trade
     event SubSettlementRecorded(bytes32 indexed tradeId, uint8 indexed index, bytes32 indexed proofHash);
-
-    /// @notice Emitted when all sub-settlements are complete and the trade is finalized
     event TradeFinalized(bytes32 indexed tradeId, uint256 timestamp);
-
-    /// @notice Emitted when a trade expires without finalization
     event TradeExpired(bytes32 indexed tradeId, uint256 timestamp);
-
-    // -------------------------------------------------------------------------
-    // Errors
-    // -------------------------------------------------------------------------
+    event TradeAbandonedUnprovable(bytes32 indexed tradeId, uint8 settledCount, uint8 cause); // L7 cause 1, 2 or 3
+    event TradeMarkedBlocked(bytes32 indexed tradeId, uint8 cause, uint256 blockedSince, uint256 expiresAt);
 
     error TradeAlreadyExists(bytes32 tradeId);
     error TradeNotFound(bytes32 tradeId);
@@ -272,83 +258,41 @@ interface ISettlementRegistry {
     error InvalidSubTradeCount(uint8 count);
     error PatternPublicInputsMismatch(bytes32 expected, bytes32 actual);
     error PatternAnalysisTypeMismatch(uint256 expected, uint256 actual);
-    /// @notice Raised when the pattern proof's `settlement_root` public input does
-    ///         not match the keccak commitment over this trade's recorded
-    ///         sub-settlement proof hashes (audit H-1).
+    error UnsupportedJurisdiction(uint8 jurisdictionId);
+    error ReportingThresholdMismatch(uint256 expected, uint256 actual);
     error SettlementRootMismatch(bytes32 expected, bytes32 actual);
-    /// @notice Raised when the same pattern proof is presented to finalize more
-    ///         than one trade (audit H-1 reuse-prevention).
     error PatternProofAlreadyUsed(bytes32 patternProofHash);
-    /// @notice Raised when a sub-settlement proof is not one of the compliance
-    ///         variants (COMPLIANCE / COMPLIANCE_SIGNED / COMPLIANCE_MULTI_SIGNED).
-    /// @dev The registry advertises "verified compliance attestation" semantics; a
-    ///      MEMBERSHIP/RISK_SCORE/PATTERN/etc. proof for the same subject and
-    ///      jurisdiction would otherwise satisfy `recordSubSettlement` and silently
-    ///      substitute a non-AML guarantee.
     error NonComplianceProofType(bytes32 proofHash, uint8 proofType);
-    /// @notice Leg attestation is past its oracle `expiresAt`.
     error AttestationExpired(bytes32 proofHash, uint256 expiresAt);
     error AttestationRevoked(bytes32 proofHash);
-    /// @notice Leg attestation was recorded (Oracle submission time) before the trade was registered.
     error AttestationPredatesTrade(bytes32 proofHash, uint256 attestedAt, uint256 tradeCreatedAt);
-    /// @notice The PATTERN proof's own `timestamp` public input predates trade registration.
-    /// @dev `proofTimestamp` is public input 7, not the Oracle attestation time, which may be later.
-    error PatternProofPredatesTrade(bytes32 proofHash, uint256 proofTimestamp, uint256 tradeCreatedAt);
-    /// @notice Proof hash already backs another leg of this trade.
-    error DuplicateSubSettlementProof(bytes32 tradeId, bytes32 proofHash);
+    error PatternProofPredatesLastLeg(bytes32 proofHash, uint256 proofTimestamp, uint256 lastSettledAt);
+    error PatternWindowTooShort(bytes32 proofHash, uint256 timeWindow, uint256 requiredWindow);
+    error DuplicateSubSettlementProof(bytes32 tradeId, bytes32 proofHash); // tradeId: the trade holding the proof
+    error TradeAlreadyAbandoned(bytes32 tradeId);
+    error ClosingNotBlocked(bytes32 tradeId);
+    error TradeUnprovable(bytes32 tradeId, uint8 cause);
+    error ClosingBlockedTransiently(bytes32 tradeId, uint8 cause);
 
-    // -------------------------------------------------------------------------
-    // Functions
-    // -------------------------------------------------------------------------
-
-    /// @notice Register a new multi-leg trade for settlement tracking
-    /// @param tradeId Unique identifier for the trade
-    /// @param jurisdictionId Jurisdiction for compliance verification
-    /// @param subTradeCount Number of sub-trades (must be in [2, 100])
-    function registerTrade(bytes32 tradeId, uint8 jurisdictionId, uint8 subTradeCount) external;
-
-    /// @notice Record a sub-settlement by linking it to a verified compliance proof
-    /// @dev Attestation: compliance variant for the trade's subject and jurisdiction,
-    ///      `block.timestamp <= expiresAt`, `timestamp >= createdAt`, unused in this trade.
-    /// @param tradeId The trade to record against
-    /// @param index The sub-trade index (0-based, must be < subTradeCount)
-    /// @param proofHash The proof hash from a prior oracle submission
+    function registerTrade(bytes32 tradeRef, uint8 jurisdictionId, uint8 subTradeCount)
+        external
+        returns (bytes32 tradeId);
+    function computeTradeId(address subject, bytes32 tradeRef) external pure returns (bytes32 tradeId);
     function recordSubSettlement(bytes32 tradeId, uint8 index, bytes32 proofHash) external;
-
-    /// @notice Finalize a trade after all sub-settlements are recorded
-    /// @dev Requires a pattern detection proof of analysis_type=STRUCTURING for the subject.
-    ///      The caller supplies the original public inputs so the registry can verify
-    ///      keccak256(patternPublicInputs) matches the attestation's stored publicInputsHash,
-    ///      then enforces analysis_type==1 (anti-structuring). VELOCITY/ROUND-AMOUNT proofs
-    ///      are rejected. The proof's `timestamp` public input must be >= `createdAt`
-    ///      (`PatternProofPredatesTrade`); the attestation's submission time is not enough.
-    /// @param tradeId The trade to finalize
-    /// @param patternProofHash Proof hash of a pattern detection proof for the subject
-    /// @param patternPublicInputs Original public inputs used to generate the pattern proof
     function finalizeTrade(bytes32 tradeId, bytes32 patternProofHash, bytes calldata patternPublicInputs) external;
-
-    /// @notice Expire a trade that has passed its expiry window without finalization
-    /// @dev Permissionless after expiry. Sets `expired`, never `finalized`.
-    /// @param tradeId The trade to expire
     function expireTrade(bytes32 tradeId) external;
-
-    /// @notice Get a settlement record
-    /// @param tradeId The trade to query
-    /// @return settlement The settlement data
+    function abandonTrade(bytes32 tradeId, bytes32 patternProofHash, bytes calldata patternPublicInputs) external;
+    function markBlocked(bytes32 tradeId) external;
+    function canAbandon(bytes32 tradeId) external view returns (bool open, uint8 cause);
+    function unprovableCause(bytes32 tradeId) external view returns (uint8 cause);
+    function legProofTrade(bytes32 proofHash) external view returns (bytes32 tradeId); // zero when unused
     function getSettlement(bytes32 tradeId) external view returns (Settlement memory settlement);
-
-    /// @notice Get all recorded sub-settlements for a trade
-    /// @param tradeId The trade to query
-    /// @return subSettlements Array of recorded sub-settlements (excludes unset entries)
     function getSubSettlements(bytes32 tradeId) external view returns (SubSettlement[] memory subSettlements);
-
-    /// @notice The oracle contract used for attestation lookups
-    /// @return The oracle address
     function oracle() external view returns (IERC8262Oracle);
 }
 ```
 
-The contract (`src/SettlementRegistry.sol`) MUST also expose these functions, which are not in the interface:
+The contract (`src/SettlementRegistry.sol`) MUST also expose these, which are not in the interface:
 
 ```solidity
 error ZeroAddress();
@@ -356,26 +300,28 @@ function computeSettlementRoot(bytes32 tradeId) external view returns (bytes32 r
 function isPatternProofUsed(bytes32 patternProofHash) external view returns (bool used);
 ```
 
+Oracle and router additions (shipped; `IERC8262Oracle` is unchanged):
+
+```solidity
+// ERC8262Oracle
+event JurisdictionReportingThresholdSet(uint8 indexed jurisdictionId, bytes32 threshold);
+function registerReportingThreshold(uint8 jurisdictionId, bytes32 threshold) external; // REGISTRAR_ROLE (O1, O2)
+function jurisdictionReportingThreshold(uint8 jurisdictionId) external view returns (bytes32 threshold);
+function resumeCount() external view returns (uint256); // L8
+function invalidationCount() external view returns (uint256); // ++ per invalidateAttestation
+// ERC8262Verifier (router)
+function resumeCount() external view returns (uint256); // L8
+function revocationCount() external view returns (uint256); // ++ per revoked verifier version
+```
+
 #### Target interface (Not yet implemented)
 
-The Anti-structuring rules change the registry ABI and add to the Oracle. Members not listed are unchanged from the shipped interface; the constructor stays `constructor(address oracle_)`. Tracked in [ERC-8262 #38](https://github.com/xochi-fi/ERC-8262/issues/38) (registry rules), [#39](https://github.com/xochi-fi/ERC-8262/issues/39) (lapsed-trade lifecycle) and [#40](https://github.com/xochi-fi/ERC-8262/issues/40) (leg chain v2).
+The lifecycle (#39), plan proof and leg chain (#40) add to the shipped ABI. Members not listed are unchanged. Tracked in [ERC-8262 #39](https://github.com/xochi-fi/ERC-8262/issues/39) (lapsed-trade lifecycle) and [#40](https://github.com/xochi-fi/ERC-8262/issues/40) (leg chain v2).
 
 ```solidity
 interface ISettlementRegistry {
     struct Settlement {
-        bytes32 tradeId; // computeTradeId(subject, tradeRef)
-        address subject;
-        uint8 jurisdictionId;
-        uint8 subTradeCount;
-        uint8 settledCount;
-        uint256 createdAt;
-        uint256 expiresAt;
-        bool finalized; // true only after a successful finalizeTrade
-        bool expired; // true only after expireTrade
-        uint64 lastSettledAt; // block time of the latest recorded leg, 0 before any
-        uint64 reportingThreshold; // copied from the Oracle at registration
-        // Lifecycle (#39) and plan proof fields, appended after #38's:
-        bool abandoned; // true only after a successful abandonTrade
+        // ... shipped fields, then appended:
         bool flagged; // true only after flagUnresolvedTrade: permanently unresolved
         bytes32 planTxSetHash; // tx_set_hash of the plan proof, zero without one
     }
@@ -388,28 +334,17 @@ interface ISettlementRegistry {
         bytes32 tradeRef,
         uint256 reportingThreshold,
         bytes32 planProofHash // zero without a plan proof
-    );
+    ); // replaces the shipped 4-field event
     event TradeAbandoned(bytes32 indexed tradeId, uint8 settledCount, bytes32 patternProofHash);
     event TradeFlaggedUnresolved(bytes32 indexed tradeId, address indexed subject, uint8 settledCount);
-    event TradeAbandonedUnprovable(bytes32 indexed tradeId, uint8 settledCount, uint8 cause); // L7: 1 revoked leg, 2 threshold, 3 PATTERN refused
 
-    error UnsupportedJurisdiction(uint8 jurisdictionId);
     error OpenTradeLimit(address subject);
     error UnresolvedTrade(bytes32 tradeId);
-    error TradeAlreadyAbandoned(bytes32 tradeId);
     error TradeAlreadyFlagged(bytes32 tradeId);
     error TradeNotFlaggable(bytes32 tradeId);
-    error ReportingThresholdMismatch(uint256 expected, uint256 actual);
-    error PatternProofPredatesLastLeg(bytes32 proofHash, uint256 proofTimestamp, uint256 lastSettledAt);
-    error PatternWindowTooShort(bytes32 proofHash, uint256 timeWindow, uint256 requiredWindow);
     error PatternTxSetMismatch(bytes32 expected, bytes32 actual);
     error PlanProofStale(bytes32 proofHash, uint256 proofTimestamp);
-    // Changed: DuplicateSubSettlementProof(tradeId, proofHash) names the trade that already holds the proof.
-    // Removed: PatternProofPredatesTrade (replaced by PatternProofPredatesLastLeg).
 
-    function registerTrade(bytes32 tradeRef, uint8 jurisdictionId, uint8 subTradeCount)
-        external
-        returns (bytes32 tradeId);
     function registerTradeWithPlan(
         bytes32 tradeRef,
         uint8 jurisdictionId,
@@ -417,10 +352,8 @@ interface ISettlementRegistry {
         bytes32 planProofHash,
         bytes calldata planPublicInputs
     ) external returns (bytes32 tradeId);
-    function abandonTrade(bytes32 tradeId, bytes32 patternProofHash, bytes calldata patternPublicInputs) external;
     function flagUnresolvedTrade(bytes32 tradeId) external;
 
-    function computeTradeId(address subject, bytes32 tradeRef) external pure returns (bytes32 tradeId);
     function computePlanRoot(bytes32 tradeId, uint8 jurisdictionId, uint8 subTradeCount)
         external
         view
@@ -428,9 +361,10 @@ interface ISettlementRegistry {
     function isLegAuthorized(bytes32 tradeId, uint8 index) external view returns (bool authorized);
     function openTrades(address subject) external view returns (bytes32[] memory tradeIds);
     function flaggedTradeCount(address subject) external view returns (uint256 count);
-    function legProofTrade(bytes32 proofHash) external view returns (bytes32 tradeId); // zero when unused
 }
 ```
+
+`abandonTrade` keeps its signature; #39 adds the closing-proof path (L2), which the shipped registry refuses with `ClosingNotBlocked`.
 
 v2 (leg chain) additions and replacements:
 
@@ -446,56 +380,64 @@ v2 (leg chain) additions and replacements:
     function isAggregateReportable(bytes32 tradeId) external view returns (bool reportable);
 ```
 
-Oracle additions (`ERC8262Oracle` only; `IERC8262Oracle` is unchanged):
-
-```solidity
-event JurisdictionReportingThresholdSet(uint8 indexed jurisdictionId, bytes32 threshold);
-function registerReportingThreshold(uint8 jurisdictionId, bytes32 threshold) external; // REGISTRAR_ROLE; replaces registerReportingThreshold(bytes32)
-function jurisdictionReportingThreshold(uint8 jurisdictionId) external view returns (bytes32 threshold);
-```
-
 #### Constants and storage (shipped)
 
-| Name               | Value                                                                           |
-| ------------------ | ------------------------------------------------------------------------------- |
-| `TRADE_TTL`        | `7 days`                                                                        |
-| `MIN_SUB_TRADES`   | `2`                                                                             |
-| `MAX_SUB_TRADES`   | `100`                                                                           |
-| `BN254_FR_MODULUS` | `21888242871839275222246405745257275088548364400416034343698204186575808495617` |
+| Name                              | Value                                                                           |
+| --------------------------------- | ------------------------------------------------------------------------------- |
+| `TRADE_TTL`                       | `7 days`                                                                        |
+| `MIN_SUB_TRADES`                  | `2`                                                                             |
+| `MAX_SUB_TRADES`                  | `16`                                                                            |
+| `MIN_BLOCK_BEFORE_DEADLINE`       | `1 days`                                                                        |
+| `MAX_TRADE_LIFETIME`              | `90 days` (the Oracle's `MAX_TIME_WINDOW`)                                      |
+| `PATTERN_MAX_REPORTING_THRESHOLD` | `204962515653461695` (`circuits/pattern/src/main.nr` `MAX_REPORTING_THRESHOLD`) |
+| `BN254_FR_MODULUS`                | `21888242871839275222246405745257275088548364400416034343698204186575808495617` |
 
 ```solidity
+struct BlockedMark { uint64 since; uint184 epoch; uint8 sealedCause; } // L8
 mapping(bytes32 tradeId => Settlement settlement) internal _settlements;
 mapping(bytes32 tradeId => mapping(uint8 index => SubSettlement subSettlement)) internal _subSettlements;
 mapping(bytes32 patternProofHash => bool used) internal _usedPatternProofs;
-mapping(bytes32 tradeId => mapping(bytes32 proofHash => bool used)) internal _usedLegProofs;
+mapping(bytes32 tradeId => BlockedMark mark) internal _blockedMarks;
+mapping(bytes32 proofHash => bytes32 tradeId) public legProofTrade; // G1
+mapping(bytes32 tradeId => uint256 epoch) internal _scannedEpoch; // leg revocation cache
 ```
 
 #### Behavior (shipped)
 
 All checks below are enforced by the registry contract. Each list is in revert order.
 
-1. `registerTrade(tradeId, jurisdictionId, subTradeCount)` MUST revert `TradeAlreadyExists` if `tradeId` has a record. It MUST revert `InvalidSubTradeCount` unless `subTradeCount` is in `[2, 100]`. It stores a `Settlement` with `subject = msg.sender`, `createdAt = block.timestamp`, `expiresAt = createdAt + 7 days`, `finalized = false`, `expired = false`, and emits `TradeRegistered`. `tradeId` is opaque to the registry: its preimage is not checked. `jurisdictionId` is not validated here; a trade with an invalid jurisdiction can never record a leg.
+1. `registerTrade(tradeRef, jurisdictionId, subTradeCount)` sets `tradeId = computeTradeId(msg.sender, tradeRef) = keccak256(abi.encode(msg.sender, tradeRef))` (R1) and MUST revert:
+
+   1. `TradeAlreadyExists` if `tradeId` has a record.
+   2. `InvalidSubTradeCount` unless `subTradeCount` is in `[2, 16]` (R2).
+   3. `UnsupportedJurisdiction` if `oracle.jurisdictionReportingThreshold(jurisdictionId)` is zero, above `PATTERN_MAX_REPORTING_THRESHOLD`, or not `isValidReportingThreshold` (R3).
+
+   It stores a `Settlement` with `subject = msg.sender`, `createdAt = block.timestamp`, `expiresAt = createdAt + 7 days`, `reportingThreshold` the value read, every flag false and `lastSettledAt = 0`, emits `TradeRegistered` and returns `tradeId`.
 
 2. `recordSubSettlement(tradeId, index, proofHash)` MUST revert:
+
    1. `TradeNotFound` if the trade has no record.
    2. `NotTradeSubject` unless `msg.sender == subject`.
    3. `TradeAlreadyFinalized` if `finalized`.
-   4. `TradeExpiredError` if `block.timestamp > expiresAt`.
-   5. `SubTradeIndexOutOfBounds` unless `index < subTradeCount`.
-   6. `SubTradeAlreadySettled` if `index` is already recorded.
-   7. `AttestationNotFound` if `oracle.getHistoricalProof(proofHash)` reverts.
-   8. `NonComplianceProofType` unless `attestation.proofType` is `0x01`, `0x07` or `0x09`.
-   9. `SubjectMismatch` unless `attestation.subject == subject`.
-   10. `JurisdictionMismatch` unless `attestation.jurisdictionId == jurisdictionId`.
-   11. `AttestationExpired` if `block.timestamp > attestation.expiresAt`.
-   12. `AttestationRevoked` if `oracle.isAttestationRevoked(proofHash)`.
-   13. `AttestationPredatesTrade` if `attestation.timestamp < createdAt`. `attestation.timestamp` is the Oracle submission time, so a leg proved before `registerTrade` and submitted after it passes.
-   14. `DuplicateSubSettlementProof` if `proofHash` already backs a leg of this trade.
+   4. `TradeAlreadyAbandoned` if `abandoned`.
+   5. `TradeExpiredError` if `block.timestamp > expiresAt`.
+   6. `SubTradeIndexOutOfBounds` unless `index < subTradeCount`.
+   7. `SubTradeAlreadySettled` if `index` is already recorded.
+   8. `AttestationNotFound` if `oracle.getHistoricalProof(proofHash)` reverts.
+   9. `NonComplianceProofType` unless `attestation.proofType` is `0x01`, `0x07` or `0x09`.
+   10. `SubjectMismatch` unless `attestation.subject == subject`.
+   11. `JurisdictionMismatch` unless `attestation.jurisdictionId == jurisdictionId`.
+   12. `AttestationExpired` if `block.timestamp > attestation.expiresAt`.
+   13. `AttestationRevoked` if `oracle.isAttestationRevoked(proofHash)`.
+   14. `AttestationPredatesTrade` if `attestation.timestamp < createdAt`. `attestation.timestamp` is the Oracle submission time, so a leg proved before `registerTrade` and submitted after it passes.
+   15. `DuplicateSubSettlementProof(holder, proofHash)` if `legProofTrade(proofHash)` is a trade (this or another; G1).
+   16. `TradeUnprovable(tradeId, cause)` while an L7 cause holds: cause 1 over the legs already recorded, then 2, then 3.
 
-   On success it marks `proofHash` used for this trade, stores `SubSettlement{index, proofHash, block.timestamp}`, increments `settledCount`, and emits `SubSettlementRecorded`.
+   On success it sets `legProofTrade(proofHash) = tradeId`, stores `SubSettlement{index, proofHash, block.timestamp}`, increments `settledCount`, sets `lastSettledAt = block.timestamp` and emits `SubSettlementRecorded`. Informative: the cause 1 re-scan of earlier legs is skipped while `invalidationCount + revocationCount` is unchanged since the last clean scan; revocation only ever turns on, so the result is the same.
 
 3. `finalizeTrade(tradeId, patternProofHash, patternPublicInputs)` MUST revert:
-   1. `TradeNotFound`, `NotTradeSubject`, `TradeAlreadyFinalized`, `TradeExpiredError` as in 2.1 to 2.4.
+
+   1. `TradeNotFound`, `NotTradeSubject`, `TradeAlreadyFinalized`, `TradeAlreadyAbandoned`, `TradeExpiredError` as in 2.1 to 2.5.
    2. `TradeNotComplete` unless `settledCount == subTradeCount`.
    3. `PatternProofRequired` if `patternProofHash == bytes32(0)`.
    4. `PatternProofAlreadyUsed` if `patternProofHash` finalized any trade before.
@@ -503,11 +445,14 @@ All checks below are enforced by the registry contract. Each list is in revert o
    6. `SubjectMismatch` unless the PATTERN attestation's `subject == subject`.
    7. `AttestationRevoked` if `oracle.isAttestationRevoked(patternProofHash)`.
    8. `PatternPublicInputsMismatch` unless `keccak256(patternPublicInputs) == attestation.publicInputsHash`.
-   9. `PatternProofPredatesTrade` if the proof's `timestamp` public input (word 7) `< createdAt`.
-   10. `PatternAnalysisTypeMismatch` unless `analysis_type` (word 0) `== 1` (STRUCTURING).
-   11. `SettlementRootMismatch` unless `settlement_root` (word 6) `== computeSettlementRoot(tradeId)`.
+   9. `PatternProofPredatesLastLeg` if the proof's `timestamp` (word 7) `< lastSettledAt` (C2).
+   10. `PatternWindowTooShort` if `time_window` (word 3) `< timestamp - createdAt` (C3).
+   11. `PatternAnalysisTypeMismatch` unless `analysis_type` (word 0) `== 1` (STRUCTURING).
+   12. `ReportingThresholdMismatch` unless `reporting_threshold` (word 2) `== reportingThreshold` (C4).
+   13. `AttestationRevoked(legProofHash)` if any recorded leg is revoked (C7).
+   14. `SettlementRootMismatch` unless `settlement_root` (word 6) `== computeSettlementRoot(tradeId)` (C1).
 
-   On success it marks `patternProofHash` used, sets `finalized = true`, and emits `TradeFinalized`. PATTERN public inputs are 8 words of 32 bytes: `[0] analysis_type, [1] result, [2] reporting_threshold, [3] time_window, [4] tx_set_hash, [5] submitter, [6] settlement_root, [7] timestamp`. The PATTERN attestation's jurisdiction and its `expiresAt` are not checked. Recorded legs are not re-checked (target: C7).
+   On success it marks `patternProofHash` used, sets `finalized = true`, and emits `TradeFinalized`. PATTERN public inputs are 8 words of 32 bytes: `[0] analysis_type, [1] result, [2] reporting_threshold, [3] time_window, [4] tx_set_hash, [5] submitter, [6] settlement_root, [7] timestamp`. The PATTERN attestation's jurisdiction and its `expiresAt` are not checked.
 
 4. `computeSettlementRoot(tradeId)` MUST return
 
@@ -515,17 +460,21 @@ All checks below are enforced by the registry contract. Each list is in revert o
    bytes32(uint256(keccak256(abi.encode(uint8 subTradeCount, bytes32[] proofHashes))) % BN254_FR_MODULUS)
    ```
 
-   where `proofHashes[i]` is the recorded `proofHash` at index `i` for `i` in `[0, subTradeCount)`. `abi.encode(uint8, bytes32[])` is `96 + 32 * N` bytes: the padded count, the array offset `0x40`, the array length, then the elements. It is not a packed concatenation. Provers MUST call this view (or reproduce it bit for bit) after the last leg is recorded and before proving the PATTERN proof.
+   where `proofHashes[i]` is the recorded `proofHash` at index `i` for `i` in `[0, subTradeCount)`, `bytes32(0)` where unrecorded. `abi.encode(uint8, bytes32[])` is `96 + 32 * N` bytes: the padded count, the array offset `0x40`, the array length, then the elements. It is not a packed concatenation. Provers MUST call this view (or reproduce it bit for bit) after the last leg is recorded and before proving the PATTERN proof.
 
-5. `expireTrade(tradeId)` is callable by anyone. It MUST revert `TradeNotFound`, `TradeAlreadyFinalized` if `finalized`, `TradeExpiredError` if already `expired`, and `TradeNotExpired` unless `block.timestamp > expiresAt`. It sets `expired = true` and MUST NOT set `finalized`. `finalized` is true only after a successful `finalizeTrade`. It emits `TradeExpired`. Leg attestations stay valid in the Oracle.
+5. `expireTrade(tradeId)` is callable by anyone. It MUST revert `TradeNotFound`, `TradeAlreadyFinalized`, `TradeAlreadyAbandoned`, `TradeExpiredError` if already `expired`, and `TradeNotExpired` unless `block.timestamp > expiresAt`. It sets `expired = true` and MUST NOT set `finalized`. It emits `TradeExpired`. Leg attestations stay valid in the Oracle. An expired trade may still be abandoned (L7); it then has both `expired` and `abandoned`.
 
-6. `getSettlement` and `getSubSettlements` MUST revert `TradeNotFound` for an unknown trade. `getSubSettlements` returns only recorded legs, in index order.
+6. `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` ignores the proof arguments. It MUST revert `TradeNotFound`, `NotTradeSubject`, `TradeAlreadyFinalized`, `TradeAlreadyAbandoned`; `ClosingNotBlocked` if neither a live L7 cause nor a sealed one exists; `ClosingBlockedTransiently(tradeId, cause)` unless `canAbandon` is open (L7). `expired` is no bar. It sets `abandoned = true`, MUST NOT set `finalized`, and emits `TradeAbandonedUnprovable(tradeId, settledCount, cause)`.
 
-Consumers that release value on registry state MUST read `finalized`, not `!expired` or `settledCount`.
+7. `markBlocked(tradeId)`: L8. `canAbandon` and `unprovableCause`: L7.
+
+8. `getSettlement`, `getSubSettlements`, `computeSettlementRoot`, `canAbandon` and `unprovableCause` MUST revert `TradeNotFound` for an unknown trade. `getSubSettlements` returns only recorded legs, in index order.
+
+Consumers that release value on registry state MUST read `finalized`, not `!expired`, `!abandoned` or `settledCount`.
 
 #### Anti-structuring check (shipped)
 
-As shipped, `finalizeTrade` requires a STRUCTURING PATTERN proof (`0x03`, `analysis_type == 1`) bound to the recorded leg `proofHash` values (checks 3.3 to 3.11). It runs only when the subject finalizes; a trade that is never finalized is never checked. The circuit leaves `settlement_root` unconstrained, the analyzed amounts and timestamps are private, unsigned prover inputs, and `reporting_threshold` can be any value registered in the Oracle. The STRUCTURING analysis flags a set in which at least `ceil(num_transactions / 2)` amounts fall in `[reporting_threshold * 90 / 100, reporting_threshold)`. The target design is in Anti-structuring below.
+`finalizeTrade` requires a STRUCTURING PATTERN proof (`0x03`, `analysis_type == 1`) dated at or after the last leg, whose window reaches back to `createdAt`, at the trade's copied threshold, bound to the recorded leg `proofHash` values, with no recorded leg revoked (checks 3.3 to 3.14). It runs only when the subject finalizes. The circuit leaves `settlement_root` unconstrained, and the analyzed amounts and timestamps are private, unsigned prover inputs. The STRUCTURING analysis flags a set in which at least `ceil(num_transactions / 2)` amounts fall in `[reporting_threshold * 90 / 100, reporting_threshold)`. The rest of the design is in Anti-structuring below.
 
 #### Submitter binding
 
@@ -535,17 +484,20 @@ Having the registry call the Oracle as a proxy was rejected. The registry would 
 
 ### Anti-structuring
 
-Every rule in this section is normative and Not yet implemented, unless marked shipped. Shipped means ERC-8262 `38dd577`. Tracking: [ERC-8262 #37](https://github.com/xochi-fi/ERC-8262/issues/37) (epic), [#38](https://github.com/xochi-fi/ERC-8262/issues/38) (Oracle threshold table and registry rules), [#39](https://github.com/xochi-fi/ERC-8262/issues/39) (lapsed-trade lifecycle), [#40](https://github.com/xochi-fi/ERC-8262/issues/40) (leg chain v2).
+Every rule in this section is normative. Shipped means ERC-8262 `78eab2c` (#73 and #76 merged); the rest is Not yet implemented. Tracking: [ERC-8262 #37](https://github.com/xochi-fi/ERC-8262/issues/37) (epic), [#38](https://github.com/xochi-fi/ERC-8262/issues/38) (Oracle threshold table and registry rules), [#39](https://github.com/xochi-fi/ERC-8262/issues/39) (lapsed-trade lifecycle), [#40](https://github.com/xochi-fi/ERC-8262/issues/40) (leg chain v2).
 
 The goal is that splitting does not change whether a trade is reportable, and that a split which moved value does not disappear without a public record. Under these rules a registered split closes only through `finalizeTrade` or `abandonTrade` with a STRUCTURING PATTERN proof bound to its legs and to the trade jurisdiction's threshold, through `abandonTrade` without a proof when governance blocks closing (L7), or by being publicly flagged unresolved.
 
-| Layer                               | Rules               | Status                                     |
-| ----------------------------------- | ------------------- | ------------------------------------------ |
-| Reporting threshold table (Oracle)  | O1-O3               | Not yet implemented (#38)                  |
-| Registration, leg and closing rules | R1-R5, G1-G3, C1-C7 | Not yet implemented (#38)                  |
-| Lifecycle                           | L1-L7               | Not yet implemented (#39)                  |
-| Plan proof                          | P1-P3               | OPTIONAL; Not yet implemented              |
-| Leg chain (v2 circuits)             | V0-V8, O4           | REQUIRED target; Not yet implemented (#40) |
+| Layer                               | Rules                            | Status                                     |
+| ----------------------------------- | -------------------------------- | ------------------------------------------ |
+| Reporting threshold table (Oracle)  | O1-O3                            | Shipped (#38)                              |
+| Registration, leg and closing rules | R1-R3, G1, G2, C1-C4, C7         | Shipped (#38)                              |
+| Governance-blocked closing          | L7, L8 (L2 without a proof)      | Shipped (#38; leg revocation cache #76)    |
+| Lifecycle                           | R4, R5, G3, L1-L6 (except below) | Not yet implemented (#39)                  |
+| Plan proof                          | P1-P3, C5                        | OPTIONAL; Not yet implemented              |
+| Leg chain (v2 circuits)             | V0-V8, C6, O4                    | REQUIRED target; Not yet implemented (#40) |
+
+Within the lifecycle rules, L4 and L5 (for `expired` and `abandoned`), the `abandoned` refusals in G2 and L1, and the proof-less path of L2 are shipped.
 
 Until the leg chain ships, the PATTERN proof is a self-attestation: its amounts are private, unsigned prover inputs. The registry and lifecycle rules fix when, against which threshold and for which recorded legs a proof is presented, and make abandonment public. They do not make the analysis honest. The leg chain makes the analysis cover exactly the amounts the legs committed to.
 
@@ -554,70 +506,104 @@ The Oracle accepts only `result = true` PATTERN proofs (`ProofResultNegative`), 
 #### Definitions and constants
 
 - **Closed**: `finalized`, `abandoned` or `flagged` is true.
-- **Lapsed**: not closed and `block.timestamp > expiresAt`. `expireTrade` need not have been called.
+- **Deadline**: `expiresAt`. It starts at `createdAt + TRADE_TTL` and moves only through `markBlocked` (L8), up to `createdAt + MAX_TRADE_LIFETIME`. Clients MUST read it from `getSettlement` and MUST NOT assume `createdAt + 7 days` or a 14-day maximum.
+- **Lapsed**: not closed and `block.timestamp > expiresAt`. `expireTrade` need not have been called. `expired` and `abandoned` may both be set.
 - **Unresolved trade**: lapsed with `settledCount >= 1`. Flagging (L3) closes it permanently as unresolved.
 - **Open**: not closed and not lapsed with `settledCount == 0`. A lapsed trade with no leg moved no value and frees its slot.
+- **Resume epoch**: `oracle.resumeCount() + router.resumeCount()`. Each counter never decreases and is bumped by every change that can lift an L7 cause 2 or 3: global `unpause`, `unpauseProofType(PATTERN)`, a reporting threshold becoming valid (Oracle), and a first PATTERN verifier set by `setVerifierInitial` or `executeVerifierUpdate` (router). Other changes MAY bump it. An unchanged epoch means every cause 2 or 3 present at the start still holds.
 
-| Name                 | Value                                                                 |
-| -------------------- | --------------------------------------------------------------------- |
-| `MAX_SUB_TRADES`     | `MAX_TRANSACTIONS` of the deployed pattern circuit: 16 (v1), 100 (v2) |
-| `MAX_OPEN_TRADES`    | `4`                                                                   |
-| `TRADE_TTL`          | `7 days` (shipped)                                                    |
-| `RESOLUTION_GRACE`   | `30 days`                                                             |
-| `PLAN_PROOF_MAX_AGE` | `1 hours`                                                             |
+| Name                        | Value                                                            |
+| --------------------------- | ---------------------------------------------------------------- |
+| `MAX_SUB_TRADES`            | `16`, the shipped pattern circuit's `MAX_TRANSACTIONS` (shipped) |
+| `MAX_OPEN_TRADES`           | `4`                                                              |
+| `TRADE_TTL`                 | `7 days` (shipped)                                               |
+| `MIN_BLOCK_BEFORE_DEADLINE` | `1 days` (shipped)                                               |
+| `MAX_TRADE_LIFETIME`        | `90 days`, the Oracle's `MAX_TIME_WINDOW` (shipped)              |
+| `RESOLUTION_GRACE`          | `30 days`                                                        |
+| `PLAN_PROOF_MAX_AGE`        | `1 hours`                                                        |
 
-`RESOLUTION_GRACE` is 30 days because an abandon proof has to stay provable for the whole grace period. A closing proof needs `time_window >= timestamp - createdAt` (C3) and the Oracle caps `time_window` at `MAX_TIME_WINDOW = 90 days`, so a closing proof exists only until `createdAt + 90 days`. The last moment to abandon is `createdAt + 7 days + 30 days = createdAt + 37 days`, leaving 53 days of margin for a longer TTL or a shorter Oracle window. Thirty days also covers an operational outage, and it bounds how often one address can lapse trades: at most `MAX_OPEN_TRADES` per 37 days, each publicly flagged.
+`RESOLUTION_GRACE` is 30 days because an abandon proof has to stay provable for the whole grace period. A closing proof needs `time_window >= timestamp - createdAt` (C3) and the Oracle caps `time_window` at `MAX_TIME_WINDOW = 90 days`, so a closing proof exists only until `createdAt + 90 days`, and an abandon with a proof is possible until `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. With an unextended deadline that is `createdAt + 37 days`, and `createdAt + 44 days` at the 14-day extension cap (L8); only a deadline pushed past `createdAt + 60 days` by repeated governance resumes leaves less than the full grace. Thirty days also covers an operational outage, and it bounds how often one address can lapse trades: at most `MAX_OPEN_TRADES` per 37 days, each publicly flagged.
 
 `MAX_OPEN_TRADES` is 4. Lazy lapse detection makes `registerTrade`, `recordSubSettlement` (G3) and `isLegAuthorized` scan the subject's open trades, and a fixed table bounds that scan. Four is the value the lifecycle prototype used with every honest flow passing, including two concurrent splits and a lapsed split alongside an in-flight one. The registry-hardening prototype's limit of 3 counted only part-paid trades and needed a separate release call; counting every open trade is simpler once lapses are detected lazily.
 
+`MAX_SUB_TRADES` stays 16 under v2 unless this XIP is amended; the v2 circuit's 100 slots (V5) allow raising it.
+
 #### Reporting threshold (Oracle)
 
-- **O1.** The Oracle MUST hold one reporting threshold per jurisdiction, read with `jurisdictionReportingThreshold(jurisdictionId)` and written with `registerReportingThreshold(jurisdictionId, threshold)` under `REGISTRAR_ROLE`. Each write MUST emit `JurisdictionReportingThresholdSet`. In timelocked deployments (`script/Deploy.s.sol` with `USE_TIMELOCK`) the write takes the Timelock's 24-hour default tier, because raising a jurisdiction's threshold weakens anti-structuring for its new trades; `revokeReportingThreshold` stays in the 6-hour tier.
-- **O2.** The write MUST add the value to the Oracle's registered reporting-threshold set if it is absent (`ReportingThresholdRegistered`), so jurisdictions can share a value and PATTERN proofs at it pass the Oracle's own validation.
-- **O3.** The threshold is in the unit of the deployed pattern circuit's amounts: whole units of the jurisdiction's reporting currency under v1 (it MUST NOT exceed the v1 circuit's `MAX_REPORTING_THRESHOLD = 204962515653461695`), 18-decimal base units of the reporting currency under v2. Threshold values are a governance decision; this XIP does not fix them.
+- **O1.** The Oracle MUST hold one reporting threshold per jurisdiction, read with `jurisdictionReportingThreshold(jurisdictionId)` and written with `registerReportingThreshold(jurisdictionId, threshold)` under `REGISTRAR_ROLE`. Each write MUST emit `JurisdictionReportingThresholdSet`. A `jurisdictionId` above 4 reverts `InvalidJurisdiction`. `threshold == 0` unsets the jurisdiction (the registry then refuses new trades there) without touching the registered set. The write is not in the Timelock's 6-hour tier, so it takes the 24-hour default tier, because raising a jurisdiction's threshold weakens anti-structuring for its new trades; that binds only where the Timelock alone holds `REGISTRAR_ROLE`. `revokeReportingThreshold` stays in the 6-hour tier. Shipped.
+- **O2.** A non-zero write MUST add the value to the Oracle's registered reporting-threshold set if it is absent (`ReportingThresholdRegistered`, and a `resumeCount` bump), so jurisdictions can share a value and PATTERN proofs at it pass the Oracle's own validation. Shipped.
+- **O3.** The threshold is in the unit of the deployed pattern circuit's amounts: whole units of the jurisdiction's reporting currency under v1 (it MUST NOT exceed the v1 circuit's `MAX_REPORTING_THRESHOLD = 204962515653461695`), 18-decimal base units of the reporting currency under v2. Threshold values are a governance decision; this XIP does not fix them. Shipped: the Oracle accepts a larger value; the registry refuses to register trades on it (R3) and `DeploymentConfig` refuses it at bootstrap.
 - **O4.** v2 is a new Oracle, verifier router and registry plus an ERC-8262 amendment (public-input tables, a constrained `settlement_root`, `u128` threshold), not a verifier upgrade: a public-input layout change needs a full redeploy (ERC-8262 `docs/DEPLOYMENT.md`). The v1 Oracle and registry MUST stay live until every v1 trade is closed or past `expiresAt + RESOLUTION_GRACE`, and no v1 trade is flagged because of the migration.
 
 #### Registration rules
 
-- **R1.** `registerTrade(tradeRef, jurisdictionId, subTradeCount)` MUST key the trade by `tradeId = keccak256(abi.encode(msg.sender, tradeRef))` (`computeTradeId`) and return it. A copied `tradeRef` registered by another address creates a different trade. Clients MUST pass `planSplit`'s random value as `tradeRef` and use the returned `tradeId` (SDK: Not yet implemented).
-- **R2.** `subTradeCount` MUST be in `[2, MAX_SUB_TRADES]` (`InvalidSubTradeCount`).
-- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or wider than the circuit's `u64` (v1), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade.
+- **R1.** `registerTrade(tradeRef, jurisdictionId, subTradeCount)` MUST key the trade by `tradeId = keccak256(abi.encode(msg.sender, tradeRef))` (`computeTradeId`) and return it. A copied `tradeRef` registered by another address creates a different trade. Clients MUST pass `planSplit`'s random value as `tradeRef` and use the returned `tradeId`. Shipped (SDK: Not yet implemented).
+- **R2.** `subTradeCount` MUST be in `[2, MAX_SUB_TRADES]` (`InvalidSubTradeCount`). Shipped.
+- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or above `MAX_REPORTING_THRESHOLD` (O3), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade's threshold. Shipped.
 - **R4.** It MUST revert `OpenTradeLimit` while the subject holds `MAX_OPEN_TRADES` open trades.
 - **R5.** It MUST revert `UnresolvedTrade` while the subject holds an unresolved trade. Detection is lazy: the registry compares `block.timestamp` with each open trade's `expiresAt` during the call.
 
 #### Leg rules
 
-- **G1.** A compliance attestation MUST back at most one leg of one trade, across all trades (`DuplicateSubSettlementProof`, naming the trade that holds it; view `legProofTrade`).
-- **G2.** `recordSubSettlement` MUST set `lastSettledAt = block.timestamp`, and MUST revert `TradeAlreadyAbandoned` or `TradeAlreadyFlagged` on a trade closed that way. Shipped checks 2.1 to 2.13 remain.
+- **G1.** A compliance attestation MUST back at most one leg of one trade, across all trades (`DuplicateSubSettlementProof`, naming the trade that holds it; view `legProofTrade`). Shipped.
+- **G2.** `recordSubSettlement` MUST set `lastSettledAt = block.timestamp`, MUST revert `TradeAlreadyAbandoned` (shipped) or `TradeAlreadyFlagged` on a trade closed that way, and MUST revert `TradeUnprovable` while an L7 cause holds (shipped). Checks 2.1 to 2.15 remain.
 - **G3.** `recordSubSettlement` SHOULD revert `UnresolvedTrade` while the subject holds an unresolved trade, so legs stop on the subject's live trades too. The lifecycle prototype measured about 9.4k gas per leg for this scan.
 
 #### Closing proof rules
 
-These apply to `finalizeTrade` and to `abandonTrade` with at least one recorded leg; C7 applies to `finalizeTrade` only. Shipped checks 3.3 to 3.8, 3.10 and 3.11 remain: non-zero, unused, PATTERN type, same subject, not revoked, public inputs hash, STRUCTURING, `settlement_root`. A closing proof is used once.
+These apply to `finalizeTrade` and to `abandonTrade` with a closing proof (#39) and at least one recorded leg; C7 applies to `finalizeTrade` only. Checks 3.3 to 3.8 and 3.11 remain: non-zero, unused, PATTERN type, same subject, not revoked, public inputs hash, STRUCTURING. A closing proof is used once.
 
-- **C1.** `settlement_root` (word 6) MUST equal `computeSettlementRoot(tradeId)`. Under v1 that is the shipped encoding over indices `[0, subTradeCount)`, with `bytes32(0)` for an unrecorded index, so an abandon proof binds to exactly the legs recorded. Under v2 it is the stored chain root (V4).
-- **C2.** The proof's `timestamp` (word 7) MUST be at or after `lastSettledAt` (`PatternProofPredatesLastLeg`). This replaces shipped check 3.9. The Oracle rejects future timestamps, so the proof was submitted after the last leg was recorded.
-- **C3.** `time_window` (word 3) MUST be at least `timestamp - createdAt` (word 7) (`PatternWindowTooShort`). Under v2 leg timestamps are leg proof timestamps, which can precede `createdAt` by up to `MAX_PROOF_AGE`, so provers SHOULD use `time_window >= timestamp - createdAt + 1 hours`.
-- **C4.** `reporting_threshold` (word 2) MUST equal `Settlement.reportingThreshold` (`ReportingThresholdMismatch`).
+- **C1.** `settlement_root` (word 6) MUST equal `computeSettlementRoot(tradeId)`. Under v1 that is the shipped encoding over indices `[0, subTradeCount)`, with `bytes32(0)` for an unrecorded index, so an abandon proof binds to exactly the legs recorded. Under v2 it is the stored chain root (V4). Shipped (check 3.14).
+- **C2.** The proof's `timestamp` (word 7) MUST be at or after `lastSettledAt` (`PatternProofPredatesLastLeg`). The Oracle rejects future timestamps, so the proof was submitted after the last leg was recorded. Shipped (check 3.9).
+- **C3.** `time_window` (word 3) MUST be at least `timestamp - createdAt` (word 7) (`PatternWindowTooShort`). Under v2 leg timestamps are leg proof timestamps, which can precede `createdAt` by up to `MAX_PROOF_AGE`, so provers SHOULD use `time_window >= timestamp - createdAt + 1 hours`. Shipped (check 3.10).
+- **C4.** `reporting_threshold` (word 2) MUST equal `Settlement.reportingThreshold` (`ReportingThresholdMismatch`). Shipped (check 3.12).
 - **C5.** v1 only: if the trade was registered with a plan proof, `tx_set_hash` (word 4) MUST equal `planTxSetHash` (`PatternTxSetMismatch`). Under v2 `tx_set_hash` is the chain root and C5 MUST NOT be applied.
 - **C6.** v2 only: the checks in V6.
-- **C7.** `finalizeTrade` MUST revert `AttestationRevoked(proofHash)` if `oracle.isAttestationRevoked(proofHash)` is true for any recorded leg. It MUST NOT use `isAttestationValid`, because leg expiry is expected: leg attestations live 24 hours, trades up to 7 days.
+- **C7.** `finalizeTrade` MUST revert `AttestationRevoked(proofHash)` if `oracle.isAttestationRevoked(proofHash)` is true for any recorded leg. It MUST NOT use `isAttestationValid`, because leg expiry is expected: leg attestations live 24 hours, trades at least 7 days. Shipped (check 3.13).
 
 #### Lifecycle rules
 
-- **L1.** `finalizeTrade` keeps its shipped checks, applies C1 to C7, MUST revert on an abandoned or flagged trade, and frees the trade's open slot.
-- **L2.** `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` is subject-only (`NotTradeSubject`). It MUST revert if the trade is finalized, abandoned or flagged, and is callable before or after `expiresAt` until the trade is flagged. With no leg recorded, or when L7 applies, the proof arguments are ignored. Otherwise it MUST apply the closing proof rules. It sets `abandoned = true`, MUST NOT set `finalized`, frees the open slot and emits `TradeAbandoned`. Under v2 it also records `aggregate_reportable` (V6).
-- **L3.** `flagUnresolvedTrade(tradeId)` is callable by anyone. It MUST revert `TradeNotFlaggable` unless the trade is an unresolved trade, L7 does not apply, and `block.timestamp > expiresAt + RESOLUTION_GRACE`. It sets the permanent `flagged` field, MUST NOT set `finalized` or `abandoned`, increments `flaggedTradeCount(subject)`, frees the open slot (which releases R5 for the subject) and emits `TradeFlaggedUnresolved`. `abandonTrade` and `finalizeTrade` MUST revert on a flagged trade.
-- **L4.** `expireTrade` is unchanged (shipped) and OPTIONAL to call. Lapse detection MUST NOT depend on it. An expired trade with recorded legs stays an unresolved trade until abandoned or flagged.
-- **L5.** `finalized` is true only after a successful `finalizeTrade`; `expired`, `abandoned` and `flagged` never imply it (shipped for `expired`). Consumers MUST read `finalized`.
-- **L6.** `isLegAuthorized(tradeId, index)` MUST return true only if the trade is registered and not closed, `block.timestamp <= expiresAt`, `index < subTradeCount` and is unrecorded, and the subject holds no unresolved trade. Venues SHOULD check it before executing a leg. The registry cannot see a leg a venue executes without asking.
-- **L7.** Governance can block closing: a recorded leg is revoked (`isAttestationRevoked`), the copied `reportingThreshold` is no longer registered in the Oracle, or the Oracle refuses PATTERN proofs (type paused, or verifier revoked without a replacement). While any cause holds, `abandonTrade` MUST accept no proof and L3 MUST NOT flag the trade. A proof-less abandon of a trade with recorded legs emits `TradeAbandonedUnprovable` with its cause.
+- **L1.** `finalizeTrade` keeps checks 3.1 to 3.14, applies C1 to C7, MUST revert on an abandoned (shipped) or flagged trade, and frees the trade's open slot.
+- **L2.** `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` is subject-only (`NotTradeSubject`). It MUST revert if the trade is finalized, abandoned or flagged, and is callable before or after `expiresAt` until the trade is flagged. With no leg recorded, or when L7 opens it, the proof arguments are ignored. Otherwise it MUST apply the closing proof rules. It sets `abandoned = true`, MUST NOT set `finalized`, frees the open slot and emits `TradeAbandoned`. Under v2 it also records `aggregate_reportable` (V6). Shipped: only the L7 path; without an open L7 cause it reverts `ClosingNotBlocked` or `ClosingBlockedTransiently`.
+- **L3.** `flagUnresolvedTrade(tradeId)` is callable by anyone. It MUST revert `TradeNotFlaggable` unless the trade is an unresolved trade, `unprovableCause(tradeId) == 0`, `canAbandon(tradeId)` is closed, and `block.timestamp > expiresAt + RESOLUTION_GRACE`. It sets the permanent `flagged` field, MUST NOT set `finalized` or `abandoned`, increments `flaggedTradeCount(subject)`, frees the open slot (which releases R5 for the subject) and emits `TradeFlaggedUnresolved`. `abandonTrade` and `finalizeTrade` MUST revert on a flagged trade.
+- **L4.** `expireTrade` is OPTIONAL to call (shipped, check 5). Lapse detection MUST NOT depend on it. An expired trade with recorded legs stays an unresolved trade until abandoned or flagged.
+- **L5.** `finalized` is true only after a successful `finalizeTrade`; `expired`, `abandoned` and `flagged` never imply it (shipped for `expired` and `abandoned`). Consumers MUST read `finalized`.
+- **L6.** `isLegAuthorized(tradeId, index)` MUST return true only if the trade is registered and not closed, `block.timestamp <= expiresAt`, `index < subTradeCount` and is unrecorded, no L7 cause holds, and the subject holds no unresolved trade. Venues SHOULD check it before executing a leg. The registry cannot see a leg a venue executes without asking.
+- **L7.** Governance can block closing. `unprovableCause(tradeId)` MUST return the lowest cause that holds, or 0:
+
+  1. a recorded leg is revoked (`isAttestationRevoked`);
+  2. the copied `reportingThreshold` is no longer registered (`isValidReportingThreshold`);
+  3. the Oracle refuses PATTERN proofs: the Oracle is paused or has PATTERN paused, or the router's `resolveVerifier(PATTERN)` reverts or returns zero (router paused, router PATTERN paused, no PATTERN verifier). The router never revokes its current version, so a revoked verifier cannot leave PATTERN without one.
+
+  While any cause holds, `recordSubSettlement` MUST revert `TradeUnprovable(tradeId, cause)` and L3 MUST NOT flag the trade. `abandonTrade` without a proof MUST succeed exactly when `canAbandon(tradeId)` returns `open`, which holds iff the trade is neither finalized nor abandoned and:
+
+  - cause 1 holds, at any time, also after `expiresAt` and `expireTrade`; or
+  - cause 2 holds and the jurisdiction's current `jurisdictionReportingThreshold` is another registered value (a completed rotation), at any time; or
+  - cause 2 or 3 holds, `block.timestamp > expiresAt`, and the trade's latest `markBlocked` observation started at least `MIN_BLOCK_BEFORE_DEADLINE` before `expiresAt` with the resume epoch unchanged since; there is no upper bound in time; or
+  - the trade is sealed (L8), whether or not a cause still holds.
+
+  The reported cause is the live one, or the sealed one when none holds. Otherwise `abandonTrade` reverts `ClosingNotBlocked` (no live or sealed cause) or `ClosingBlockedTransiently(tradeId, cause)`. A proof-less abandon, with or without recorded legs, sets `abandoned` and emits `TradeAbandonedUnprovable(tradeId, settledCount, cause)`. `unprovableCause` is the live cause only: non-zero does not mean the abandon is open, and it can be 0 while `canAbandon` is `(true, c)` on a sealed trade. `canAbandon` returns `(false, 0)` on a finalized or abandoned trade.
+
+- **L8.** `markBlocked(tradeId)` is permissionless and repeatable. It MUST revert `TradeNotFound`, `TradeAlreadyFinalized` or `TradeAlreadyAbandoned`, then:
+
+  - **Up to `expiresAt`** it MUST revert `ClosingNotBlocked` unless a cause holds. It starts a new observation (`since = block.timestamp`, `epoch` = resume epoch) if the trade was never marked or the epoch changed, and otherwise keeps `since`. It then sets `expiresAt = max(expiresAt, min(max(min(now + TRADE_TTL, createdAt + 2 * TRADE_TTL), since + MIN_BLOCK_BEFORE_DEADLINE), createdAt + MAX_TRADE_LIFETIME))`, so the trade can record and finalize after the cause lifts, a block early in the trade extends nothing, and a block first seen in the last day before the 14-day cap keeps its day.
+  - **Past `expiresAt`** it seals: it MUST succeed iff `canAbandon` is open, for any cause, extends nothing, and stores that cause (`sealedCause`, first seal only), so the abandon stays open whatever resumes later. Otherwise it reverts `TradeExpiredError`.
+  - It emits `TradeMarkedBlocked(tradeId, cause, blockedSince, expiresAt)`; a seal is the event with `block.timestamp > expiresAt`, and a cause 1 seal may carry `blockedSince = 0`.
+
+  Keeper duties. Wallets, SDK keepers and other keepers MUST call `markBlocked` whenever they observe a cause (`TradeUnprovable`, `unprovableCause != 0`) on an open trade, and again after every unpause or other resume while a cause holds. After `expiresAt` they MUST seal, or the subject abandon, in the first block in which `canAbandon` is open. Integrators MUST account for these residuals, which the registry does not prevent:
+
+  1. A block that spans `expiresAt` and that nobody marked gives no abandon, except under cause 1 or a completed rotation.
+  2. Before `expiresAt` any resume (any unpause at the Oracle or router, a new value in the registered-threshold set for any jurisdiction, a first PATTERN verifier) breaks continuity, even one unrelated to the trade; the next mark restarts the observation. After `expiresAt`, a resume before anyone seals or abandons closes the abandon for good, and the trade can then only be expired. Per-resume timestamps in the Oracle and router would remove this (deferred, #39).
+  3. A completed rotation counts as permanent, although governance could re-register the old value and make the trade finalizable again; a trade sealed on it stays abandonable.
+  4. Past the 14-day cap each mark leaves the block exactly its day, so the abandon opens once a resume-free day passes after a mark. A block that sees a governance resume at least every 24 hours, each re-marked, from about day 13 to day 89 reaches the 90-day ceiling with less than a day and cannot be abandoned.
+
+  Whole-transaction gas (Gas): about 123k for a first mark, 106k for a repeat or a seal, 97k for a sealed `abandonTrade`.
 
 #### Plan proof (OPTIONAL)
 
 - **P1.** `registerTradeWithPlan(tradeRef, jurisdictionId, subTradeCount, planProofHash, planPublicInputs)` applies R1 to R5 and then MUST check the plan proof: PATTERN type, same subject, not revoked, unused (then marked used), public inputs hash, `analysis_type == 1`, `reporting_threshold == Settlement.reportingThreshold`, `settlement_root == computePlanRoot(tradeId, jurisdictionId, subTradeCount)`, and `timestamp >= block.timestamp - PLAN_PROOF_MAX_AGE` (`PlanProofStale`). `computePlanRoot` is `bytes32(uint256(keccak256(abi.encode(address(this), tradeId, jurisdictionId, subTradeCount))) % BN254_FR_MODULUS)`.
 - **P2.** It stores the plan's `tx_set_hash` as `planTxSetHash` (C5 then applies under v1) and emits it in `TradeRegistered.planProofHash`.
-- **P3.** Cost: one extra PATTERN submission, 2,969,089 gas per transaction with the real verifier (`GasBenchmarkTest:test_gas_submitCompliance_PATTERN`, `forge test --isolate`), plus about 60.6k registry gas in the lifecycle prototype. It stops a wallet whose own analysis of the planned split reports structuring from paying the first leg (`test_attack_legsSettleBeforeAnalysis`), and under v1 it stops the analysed set being chosen after the legs paid (`test_attack_analysedSetChosenAfterLegs`). It does not stop a prover who lies about amounts, since both the plan set and the closing set are prover-chosen under v1, and it does nothing about splitting across wallets.
+- **P3.** Cost: one extra PATTERN submission, 3,126,122 gas per transaction with the real verifier (Gas), plus about 60.6k registry gas in the lifecycle prototype. It stops a wallet whose own analysis of the planned split reports structuring from paying the first leg (`test_attack_legsSettleBeforeAnalysis`), and under v1 it stops the analysed set being chosen after the legs paid (`test_attack_analysedSetChosenAfterLegs`). It does not stop a prover who lies about amounts, since both the plan set and the closing set are prover-chosen under v1, and it does nothing about splitting across wallets.
 
 #### Leg chain (v2, REQUIRED target)
 
@@ -654,13 +640,15 @@ One `jurisdictionId` covers every entry. The batch MUST hold 1 to `MAX_BATCH_SIZ
 For N >= 2, where the registry is deployed (Deployment), a client MUST perform these steps in this order:
 
 1. `planSplit` (SDK).
-2. `registerTrade(tradeId, jurisdictionId, N)` and wait for inclusion. Legs submitted to the Oracle before this block revert `AttestationPredatesTrade` when recorded.
+2. `tradeId = registerTrade(tradeRef, jurisdictionId, N)` with `tradeRef` the plan's random value (R1), and wait for inclusion. Legs submitted to the Oracle before this block revert `AttestationPredatesTrade` when recorded.
 3. Prove the legs (`proveBatch` for `0x01`, or per leg) in a type the jurisdiction accepts (Oracle constraint 6) and submit them to the Oracle (`submitCompliance` or `submitComplianceBatch`) within `MAX_PROOF_AGE` of each proof's timestamp.
 4. `recordSubSettlement` for every index, each before its attestation expires.
-5. `computeSettlementRoot(tradeId)`; prove a STRUCTURING PATTERN proof with that `settlement_root` and a `timestamp` at or after `createdAt` (SDK: `notBefore: createdAt`); submit it to the Oracle within `MAX_PROOF_AGE`.
-6. `finalizeTrade(tradeId, patternProofHash, patternPublicInputs)` before `expiresAt`.
+5. `computeSettlementRoot(tradeId)`; prove a STRUCTURING PATTERN proof with that `settlement_root`, `reporting_threshold` equal to the copied value, a `timestamp` at or after `lastSettledAt` and `time_window >= timestamp - createdAt` (C1 to C4); submit it to the Oracle within `MAX_PROOF_AGE`.
+6. `finalizeTrade(tradeId, patternProofHash, patternPublicInputs)` by `expiresAt`, read from `getSettlement`.
 
-Target flow (Not yet implemented): step 2 becomes `tradeId = registerTrade(tradeRef, jurisdictionId, N)` (or `registerTradeWithPlan`); in step 5 the closing proof follows C1 to C5 (`time_window` reaching back to `createdAt`, `reporting_threshold` equal to the copied value); a revoked leg blocks step 6 (C7), and the trade is then abandoned without a proof (L7); a trade that cannot be finalized is closed with `abandonTrade`. Under v2 each leg is proved on the previous leg's `settlement_link_out` and recorded in chain order with its public inputs.
+Throughout steps 3 to 6, on `TradeUnprovable` or `unprovableCause(tradeId) != 0` the client MUST stop recording legs and perform the L8 keeper duties, and then either finish once the cause lifts (within the extended `expiresAt`) or abandon without a proof once `canAbandon` opens (L7). A revoked leg (cause 1) blocks step 6 (C7) for good.
+
+Target flow (Not yet implemented): step 2 MAY be `registerTradeWithPlan`; a trade that cannot be finalized is closed with `abandonTrade` and a closing proof (L2). Under v2 each leg is proved on the previous leg's `settlement_link_out` and recorded in chain order with its public inputs.
 
 ### SDK integration
 
@@ -681,42 +669,43 @@ export type { Settlement, SubSettlement } from "./settlement-registry.js";
 
 `SettlementRegistryClient` is a typed viem wrapper with the same pattern as `ERC8262Oracle`. Its methods map one to one onto the registry: `registerTrade`, `recordSubSettlement`, `finalizeTrade(tradeId, patternProofHash, patternPublicInputs)`, `expireTrade`, `getSettlement`, `getSubSettlements`, `computeSettlementRoot`, `oracle`. Its constructor throws on the zero address (registry not deployed). `provePlan` is the XIP-2 adapter over `proveBatch`.
 
-Not yet implemented in the SDK: the target `registerTrade` and `registerTradeWithPlan` ABI, `abandonTrade`, `flagUnresolvedTrade`, `isLegAuthorized`, a `planSplit` cap of `MAX_SUB_TRADES`, and (v2) `leg_amount`, `leg_salt` and chain-ordered leg proving.
+The client at xochi-sdk `81239c6` targets the ERC-8262 `38dd577` registry ABI and cannot drive the `78eab2c` registry. Not yet implemented in the SDK: the shipped `registerTrade(tradeRef, ...)` ABI and its returned `tradeId`, `abandonTrade`, `markBlocked`, `canAbandon`, `unprovableCause`, `legProofTrade`, the L8 keeper duties, a `planSplit` cap of 16, the target `registerTradeWithPlan`, `flagUnresolvedTrade` and `isLegAuthorized`, and (v2) `leg_amount`, `leg_salt` and chain-ordered leg proving. The shipped-ABI items are tracked in xochi-sdk #390.
 
 ### Trust boundaries
 
-| Requirement                                                                                        | Enforced by                                        | Status                                         |
-| -------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------- |
-| Per-asset `MIN_SPLIT_THRESHOLD`; no split for an asset without a row                               | SDK (`planSplit`)                                  | Not yet implemented (one value for all assets) |
-| `maxSubTrades` in `[2, MAX_SUB_TRADES]`                                                            | SDK (`planSplit`)                                  | Not yet implemented (SDK allows 100)           |
-| `minSubTradeSize > 0`, deterministic split, CSPRNG nonce                                           | SDK (`planSplit`)                                  | Shipped                                        |
-| Sequential proving                                                                                 | SDK (`proveBatch`)                                 | Shipped                                        |
-| N = 1 skips the registry                                                                           | Client; registry reverts `InvalidSubTradeCount`    | Shipped                                        |
-| Leg proofs are compliance variants; leg subject, jurisdiction, liveness, revocation, not predating | Registry                                           | Shipped                                        |
-| Closing proof type, subject, revocation, inputs hash, STRUCTURING, `settlement_root`, single use   | Registry                                           | Shipped                                        |
-| `expired` never reads `finalized`                                                                  | Registry                                           | Shipped                                        |
-| `submitter == msg.sender`; proof freshness (1 h) and timestamp ratchet                             | Oracle                                             | Shipped                                        |
-| Leg type accepted by the jurisdiction (constraint 6)                                               | Oracle                                             | Shipped                                        |
-| `reporting_threshold` is a registered value                                                        | Oracle                                             | Shipped (any jurisdiction's value)             |
-| PATTERN result matches the analyzed set                                                            | Circuit                                            | Shipped                                        |
-| Threshold table per jurisdiction (O1-O3)                                                           | Oracle, `REGISTRAR_ROLE` through Timelock          | Not yet implemented                            |
-| `tradeId` keyed by subject (R1); leg cap (R2); threshold copied (R3)                               | Registry                                           | Not yet implemented                            |
-| Open-trade limit (R4); lazy lapse block (R5)                                                       | Registry                                           | Not yet implemented                            |
-| Leg attestation single-use across trades (G1)                                                      | Registry                                           | Not yet implemented (shipped: per trade)       |
-| Legs frozen while an unresolved trade exists (G3, SHOULD)                                          | Registry                                           | Not yet implemented                            |
-| Closing proof after the last leg (C2), window to `createdAt` (C3), threshold (C4)                  | Registry; Oracle no-future and 90-day window rules | Not yet implemented                            |
-| No recorded leg revoked at finalize (C7)                                                           | Registry                                           | Not yet implemented                            |
-| `abandonTrade` (L2), `flagUnresolvedTrade` (L3), `abandoned`/`flagged` never read `finalized` (L5) | Registry                                           | Not yet implemented                            |
-| Governance-blocked trades close without proof, never flagged (L7)                                  | Registry                                           | Not yet implemented                            |
-| Venue checks `isLegAuthorized` (L6, SHOULD)                                                        | Venue                                              | Not yet implemented                            |
-| Plan proof checks (P1, OPTIONAL)                                                                   | Registry                                           | Not yet implemented                            |
-| Analyzed set is exactly the committed legs (V2-V5)                                                 | Circuits and registry                              | Not yet implemented (v2)                       |
-| `aggregate_reportable` computed (V5) and recorded (V6)                                             | Circuit; registry                                  | Not yet implemented (v2)                       |
-| One split in flight per `(subject, jurisdictionId)` (SHOULD)                                       | Nothing; late legs revert in the Oracle            | -                                              |
-| Committed amount equals the transferred amount (V8)                                                | Nothing in this XIP; venue SHOULD                  | -                                              |
-| Conversion of a token amount into the reporting currency                                           | Nothing; needs a trusted price                     | -                                              |
+| Requirement                                                                                        | Enforced by                                        | Status                                           |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------ |
+| Per-asset `MIN_SPLIT_THRESHOLD`; no split for an asset without a row                               | SDK (`planSplit`)                                  | Not yet implemented (one value for all assets)   |
+| `maxSubTrades` in `[2, 16]`                                                                        | SDK (`planSplit`); registry rejects above 16 (R2)  | Registry shipped; SDK allows 100                 |
+| `minSubTradeSize > 0`, deterministic split, CSPRNG nonce                                           | SDK (`planSplit`)                                  | Shipped                                          |
+| Sequential proving                                                                                 | SDK (`proveBatch`)                                 | Shipped                                          |
+| N = 1 skips the registry                                                                           | Client; registry reverts `InvalidSubTradeCount`    | Shipped                                          |
+| Leg proofs are compliance variants; leg subject, jurisdiction, liveness, revocation, not predating | Registry                                           | Shipped                                          |
+| Closing proof type, subject, revocation, inputs hash, STRUCTURING, `settlement_root`, single use   | Registry                                           | Shipped                                          |
+| `expired`, `abandoned` never read `finalized` (L5)                                                 | Registry                                           | Shipped                                          |
+| `submitter == msg.sender`; proof freshness (1 h) and timestamp ratchet                             | Oracle                                             | Shipped                                          |
+| Leg type accepted by the jurisdiction (constraint 6)                                               | Oracle                                             | Shipped                                          |
+| `reporting_threshold` is a registered value                                                        | Oracle                                             | Shipped                                          |
+| PATTERN result matches the analyzed set                                                            | Circuit                                            | Shipped                                          |
+| Threshold table per jurisdiction (O1-O3)                                                           | Oracle, `REGISTRAR_ROLE` through Timelock          | Shipped                                          |
+| `tradeId` keyed by subject (R1); leg cap (R2); threshold copied (R3)                               | Registry                                           | Shipped                                          |
+| Open-trade limit (R4); lazy lapse block (R5)                                                       | Registry                                           | Not yet implemented                              |
+| Leg attestation single-use across trades (G1)                                                      | Registry                                           | Shipped                                          |
+| Legs frozen while an unresolved trade exists (G3, SHOULD)                                          | Registry                                           | Not yet implemented                              |
+| Closing proof after the last leg (C2), window to `createdAt` (C3), threshold (C4)                  | Registry; Oracle no-future and 90-day window rules | Shipped                                          |
+| No recorded leg revoked at finalize (C7)                                                           | Registry                                           | Shipped                                          |
+| No leg recorded while an L7 cause holds; governance-blocked trades close without proof (L7)        | Registry                                           | Shipped                                          |
+| A governance block is marked, extended and sealed (L8)                                             | Keepers (MUST); registry checks continuity         | Registry shipped; SDK keeper Not yet implemented |
+| `abandonTrade` with a closing proof (L2), `flagUnresolvedTrade` (L3), `flagged` (L5)               | Registry                                           | Not yet implemented                              |
+| Venue checks `isLegAuthorized` (L6, SHOULD)                                                        | Venue                                              | Not yet implemented                              |
+| Plan proof checks (P1, OPTIONAL)                                                                   | Registry                                           | Not yet implemented                              |
+| Analyzed set is exactly the committed legs (V2-V5)                                                 | Circuits and registry                              | Not yet implemented (v2)                         |
+| `aggregate_reportable` computed (V5) and recorded (V6)                                             | Circuit; registry                                  | Not yet implemented (v2)                         |
+| One split in flight per `(subject, jurisdictionId)` (SHOULD)                                       | Nothing; late legs revert in the Oracle            | -                                                |
+| Committed amount equals the transferred amount (V8)                                                | Nothing in this XIP; venue SHOULD                  | -                                                |
+| Conversion of a token amount into the reporting currency                                           | Nothing; needs a trusted price                     | -                                                |
 
-Caller- and prover-supplied inputs under the target design, and what binds them:
+Caller- and prover-supplied inputs, and what binds them:
 
 - `tradeRef`: caller. Combined with `msg.sender` into `tradeId` (R1).
 - `jurisdictionId`: caller. It selects the copied threshold (R3), but nothing binds it to the subject's real jurisdiction.
@@ -794,13 +783,13 @@ The [Xochi whitepaper](https://xochi.fi/whitepaper) (Appendix, "Settlement Split
 
 ## Backwards Compatibility
 
-- The shipped layer does not modify the Oracle (`ERC8262Oracle`), Verifier (`ERC8262Verifier`) or `ComplianceAttestation` struct. O1 and v2 do.
-- `SettlementRegistry` is a new standalone contract; `planSplit`, `proveBatch`, `provePlan` and `SettlementRegistryClient` are new SDK exports.
+- ERC-8262 `78eab2c` adds the threshold table (O1, O2) and `resumeCount` and `invalidationCount` to `ERC8262Oracle`, and `resumeCount` and `revocationCount` to `ERC8262Verifier`. `IERC8262Oracle` and the `ComplianceAttestation` struct are unchanged. v2 changes public input counts.
+- `SettlementRegistry` is a standalone contract; `planSplit`, `proveBatch`, `provePlan` and `SettlementRegistryClient` are SDK exports.
 - Consumers that do not split are unaffected.
 
-The registry ABI in this version differs from the text merged in PR #1 and PR #4 (`uint8` counts and indexes, three-argument `finalizeTrade`, the `expired` flag, new errors, `IERC8262Oracle`). No implementation of the earlier text exists; the shipped contract has always matched this version's ABI.
+The registry ABI in this version differs from the text merged in PR #1 and PR #4 (`uint8` counts and indexes, three-argument `finalizeTrade`, the `expired` flag, new errors, `IERC8262Oracle`). No implementation of the earlier text exists.
 
-The target design breaks the shipped ABI: `registerTrade` takes `tradeRef` and returns `tradeId`, `Settlement` and `TradeRegistered` gain fields, `PatternProofPredatesTrade` is replaced, and the Oracle gains the threshold table. Under v2, `recordSubSettlement` takes `legPublicInputs`, `TradeFinalized` gains `aggregateReportable`, and the compliance and PATTERN public input counts change (8, 11, 16 and 10): an ERC-8262 amendment and a full redeploy (O4), tracked in #40. The registry is immutable, so the target ships as a new deployment; trades on the shipped registry stay readable there.
+ERC-8262 `78eab2c` breaks the `38dd577` registry ABI: `registerTrade` takes `tradeRef` and returns `tradeId`; `Settlement` gains `lastSettledAt`, `reportingThreshold` and `abandoned` (appended, so the tuple keeps its prefix); `abandonTrade`, `markBlocked`, `canAbandon`, `unprovableCause`, `legProofTrade`, `computeTradeId`, two events and seven errors are added; `PatternProofPredatesTrade` is replaced by `PatternProofPredatesLastLeg`; `DuplicateSubSettlementProof` names the trade that holds the proof; the leg cap drops from 100 to 16. The registry needs an Oracle and router from the same release (Deployment), so it ships as a new deployment with them; trades on the `38dd577` registry stay readable there. Clients MUST NOT assume `expiresAt == createdAt + 7 days`. The lifecycle (#39) and plan proof add fields and change `TradeRegistered`; under v2, `recordSubSettlement` takes `legPublicInputs`, `TradeFinalized` gains `aggregateReportable`, and the compliance and PATTERN public input counts change (8, 11, 16 and 10): an ERC-8262 amendment and a full redeploy (O4), tracked in #40.
 
 ## Test Cases
 
@@ -808,20 +797,20 @@ The target design breaks the shipped ABI: `registerTrade` takes `tradeRef` and r
 
 Amounts in wei. Defaults unless stated: `splitThreshold = 100000000000000000000`, `maxSubTrades = 10`, `minSubTradeSize = 1000000000000000000`. Every output sums to `totalAmount`.
 
-| #   | `totalAmount`            | Config override                                                                  | Legs | Output (wei)                                                                                             |
-| --- | ------------------------ | -------------------------------------------------------------------------------- | ---- | -------------------------------------------------------------------------------------------------------- |
-| 1   | `500000000000000000000`  | none                                                                             | 5    | 5 x `100000000000000000000`                                                                              |
-| 2   | `350000000000000000000`  | none                                                                             | 4    | 4 x `87500000000000000000`                                                                               |
-| 3   | `350000000000000000001`  | none                                                                             | 4    | 3 x `87500000000000000000`, then `87500000000000000001`                                                  |
-| 4   | `100000000000000000000`  | none                                                                             | 1    | `100000000000000000000` (equal to threshold, no split)                                                   |
-| 5   | `100000000000000000001`  | none                                                                             | 2    | `50000000000000000000`, `50000000000000000001`                                                           |
-| 6   | `50000000000000000000`   | none                                                                             | 1    | `50000000000000000000`                                                                                   |
-| 7   | `1000000000000000000000` | `maxSubTrades = 5`                                                               | 5    | 5 x `200000000000000000000` (clamped)                                                                    |
-| 8   | `25000000000000000001`   | `splitThreshold = 10000000000000000000`, `minSubTradeSize = 9000000000000000000` | 2    | `12500000000000000000`, `12500000000000000001`                                                           |
-| 9   | `11000000000000000000`   | `splitThreshold = 10000000000000000000`, `minSubTradeSize = 6000000000000000000` | 1    | `11000000000000000000` (reduced to N = 1)                                                                |
-| 10  | `1000000000000000000000` | `splitThreshold = 10000000000000000000`, `maxSubTrades = 100`                    | 100  | 100 x `10000000000000000000` (shipped; rejected under the target until v2, see Leg cap and amount units) |
-| 11  | `10000000000000000000`   | `splitThreshold = 3000000000000000000`                                           | -    | Throws: below `MIN_SPLIT_THRESHOLD`                                                                      |
-| 12  | `500000000000000000000`  | `maxSubTrades = 101`                                                             | -    | Throws: `maxSubTrades` outside `[2, 100]`                                                                |
+| #   | `totalAmount`            | Config override                                                                  | Legs | Output (wei)                                                                     |
+| --- | ------------------------ | -------------------------------------------------------------------------------- | ---- | -------------------------------------------------------------------------------- |
+| 1   | `500000000000000000000`  | none                                                                             | 5    | 5 x `100000000000000000000`                                                      |
+| 2   | `350000000000000000000`  | none                                                                             | 4    | 4 x `87500000000000000000`                                                       |
+| 3   | `350000000000000000001`  | none                                                                             | 4    | 3 x `87500000000000000000`, then `87500000000000000001`                          |
+| 4   | `100000000000000000000`  | none                                                                             | 1    | `100000000000000000000` (equal to threshold, no split)                           |
+| 5   | `100000000000000000001`  | none                                                                             | 2    | `50000000000000000000`, `50000000000000000001`                                   |
+| 6   | `50000000000000000000`   | none                                                                             | 1    | `50000000000000000000`                                                           |
+| 7   | `1000000000000000000000` | `maxSubTrades = 5`                                                               | 5    | 5 x `200000000000000000000` (clamped)                                            |
+| 8   | `25000000000000000001`   | `splitThreshold = 10000000000000000000`, `minSubTradeSize = 9000000000000000000` | 2    | `12500000000000000000`, `12500000000000000001`                                   |
+| 9   | `11000000000000000000`   | `splitThreshold = 10000000000000000000`, `minSubTradeSize = 6000000000000000000` | 1    | `11000000000000000000` (reduced to N = 1)                                        |
+| 10  | `1000000000000000000000` | `splitThreshold = 10000000000000000000`, `maxSubTrades = 16`                     | 16   | 16 x `62500000000000000000` (clamped)                                            |
+| 11  | `10000000000000000000`   | `splitThreshold = 3000000000000000000`                                           | -    | Throws: below `MIN_SPLIT_THRESHOLD`                                              |
+| 12  | `500000000000000000000`  | `maxSubTrades = 17`                                                              | -    | Throws: `maxSubTrades` outside `[2, 16]` (xochi-sdk `81239c6` accepts up to 100) |
 
 Row 8: `ceil(25000000000000000001 / 10000000000000000000) = 3`; `25000000000000000001 / 3 = 8333333333333333333 < 9000000000000000000`, so `n = 2`. Row 9: `n = 2`, `5500000000000000000 < 6000000000000000000`, so `n = 1`.
 
@@ -843,40 +832,55 @@ root          = 0x1b3c3e22ea2e2602e33a6d2fde86bddda4c5de56cb789e331cb45095969e7a
 ### End-to-end (Alice, EU = 0, 500 ETH)
 
 ```
-1. planSplit(500000000000000000000, 0, alice) -> tradeId T, 5 legs of 100000000000000000000
-2. registry.registerTrade(T, 0, 5) -> createdAt C, expiresAt C + 604800
+1. planSplit(500000000000000000000, 0, alice) -> plan.tradeId R (the tradeRef), 5 legs of 100000000000000000000
+2. T = registry.registerTrade(R, 0, 5) -> T = keccak256(abi.encode(alice, R)), createdAt C, expiresAt C + 604800,
+   reportingThreshold Th = oracle.jurisdictionReportingThreshold(0)
 3. proveBatch(prover, plan, complianceInput) -> 5 COMPLIANCE proofs, timestamps non-decreasing, all >= C - 3600
 4. oracle.submitComplianceBatch(0, [0x01 x5], proofs, publicInputs, [providerSetHash x5]) within 1 h of the proof timestamps
    -> proofHash[0..4], attestation.timestamp >= C
-5. for i in 0..4: registry.recordSubSettlement(T, i, proofHash[i])
+5. for i in 0..4: registry.recordSubSettlement(T, i, proofHash[i]) -> lastSettledAt L
 6. root = registry.computeSettlementRoot(T)
-7. prover.provePattern({ analysisType: 1, settlementRoot: root, submitter: alice, notBefore: C, ... })
+7. prover.provePattern({ analysisType: 1, settlementRoot: root, reportingThreshold: Th, submitter: alice,
+   timestamp t >= L, timeWindow >= t - C, ... })
    oracle.submitCompliance(0, 0x03, patternProof, patternPublicInputs, providerSetHash) -> P
 8. registry.finalizeTrade(T, P, patternPublicInputs)
-9. registry.getSettlement(T) -> { subject: alice, subTradeCount: 5, settledCount: 5, finalized: true, expired: false }
+9. registry.getSettlement(T) -> { subject: alice, subTradeCount: 5, settledCount: 5, finalized: true, expired: false,
+   lastSettledAt: L, reportingThreshold: Th, abandoned: false }
 ```
 
 ### Registry guards
 
-Starting from step 2 above unless stated:
+Starting from step 2 above unless stated. `D = 86400`. "Pause" is `oracle.pauseProofType(0x03)` (L7 cause 3) and "resume" its `unpauseProofType`.
 
-| Action                                                       | Result                                         |
-| ------------------------------------------------------------ | ---------------------------------------------- |
-| `registerTrade(T2, 0, 1)`                                    | `InvalidSubTradeCount(1)`                      |
-| `registerTrade(T2, 0, 101)`                                  | `InvalidSubTradeCount(101)`                    |
-| `registerTrade(T, 0, 5)` again                               | `TradeAlreadyExists(T)`                        |
-| Record a MEMBERSHIP (`0x05`) or PATTERN proof as a leg       | `NonComplianceProofType(proofHash, type)`      |
-| Record `proofHash[0]` at index 0 and again at index 1        | `DuplicateSubSettlementProof(T, proofHash[0])` |
-| Record a leg submitted to the Oracle before block C          | `AttestationPredatesTrade(...)`                |
-| Record a leg after its attestation's `expiresAt`             | `AttestationExpired(...)`                      |
-| `finalizeTrade` with 3 of 5 recorded                         | `TradeNotComplete(T, 3, 5)`                    |
-| Finalize with a VELOCITY (`analysis_type = 2`) PATTERN proof | `PatternAnalysisTypeMismatch(1, 2)`            |
-| Finalize with a PATTERN proof whose `settlement_root` is 0   | `SettlementRootMismatch(root, 0)`              |
-| Finalize with a PATTERN proof whose `timestamp` is `C - 1`   | `PatternProofPredatesTrade(P, C - 1, C)`       |
-| Finalize trade T2 with `P` after it finalized T              | `PatternProofAlreadyUsed(P)`                   |
-| `expireTrade(T)` at `block.timestamp == C + 604800`          | `TradeNotExpired(T)`                           |
-| `expireTrade(T)` at `C + 604801`, unfinalized                | `expired = true`, `finalized = false`          |
-| `finalizeTrade` or `recordSubSettlement` after that          | `TradeExpiredError(T)`                         |
+| Action                                                                                                | Result                                                                       |
+| ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `registerTrade(R2, 0, 1)` or `registerTrade(R2, 0, 17)`                                               | `InvalidSubTradeCount(1)`, `InvalidSubTradeCount(17)`                        |
+| `registerTrade(R, 0, 5)` again from alice                                                             | `TradeAlreadyExists(T)`                                                      |
+| `registerTrade(R, 0, 5)` from bob                                                                     | New trade `keccak256(abi.encode(bob, R))`                                    |
+| `registerTrade(R2, 5, 2)` (no threshold for jurisdiction 5)                                           | `UnsupportedJurisdiction(5)`                                                 |
+| Record a MEMBERSHIP (`0x05`) or PATTERN proof as a leg                                                | `NonComplianceProofType(proofHash, type)`                                    |
+| Record `proofHash[0]` at index 0, then again at index 1 or in another trade                           | `DuplicateSubSettlementProof(T, proofHash[0])`                               |
+| Record a leg submitted to the Oracle before block C                                                   | `AttestationPredatesTrade(...)`                                              |
+| Record a leg after its attestation's `expiresAt`                                                      | `AttestationExpired(...)`                                                    |
+| `finalizeTrade` with 3 of 5 recorded                                                                  | `TradeNotComplete(T, 3, 5)`                                                  |
+| Finalize with a VELOCITY (`analysis_type = 2`) PATTERN proof                                          | `PatternAnalysisTypeMismatch(1, 2)`                                          |
+| Finalize with a PATTERN proof whose `settlement_root` is 0                                            | `SettlementRootMismatch(root, 0)`                                            |
+| Finalize with a PATTERN proof whose `timestamp` is `L - 1`                                            | `PatternProofPredatesLastLeg(P, L - 1, L)`                                   |
+| Finalize with `reporting_threshold` another jurisdiction's registered value                           | `ReportingThresholdMismatch(Th, value)`                                      |
+| Finalize after `invalidateAttestation(proofHash[2])`                                                  | `AttestationRevoked(proofHash[2])`                                           |
+| Legs 0-2 recorded, `invalidateAttestation(proofHash[0])`; record leg 3; then `abandonTrade(T, 0, "")` | `TradeUnprovable(T, 1)`; then abandoned, `TradeAbandonedUnprovable(T, 3, 1)` |
+| Finalize trade T2 with `P` after it finalized T                                                       | `PatternProofAlreadyUsed(P)`                                                 |
+| `abandonTrade(T, 0, "")` with no cause                                                                | `ClosingNotBlocked(T)`                                                       |
+| Pause; record a leg                                                                                   | `TradeUnprovable(T, 3)`                                                      |
+| Pause; `abandonTrade(T, 0, "")` before `expiresAt`                                                    | `ClosingBlockedTransiently(T, 3)`                                            |
+| Pause and `markBlocked(T)` at `C + 5D`                                                                | `expiresAt = C + 12D`; `TradeMarkedBlocked(T, 3, C + 5D, C + 12D)`           |
+| Then, still paused, `abandonTrade(T, 0, "")` at `C + 12D + 1`                                         | abandoned, `TradeAbandonedUnprovable(T, settledCount, 3)`                    |
+| As above, but resume and pause again at `C + 6D` without re-marking                                   | `ClosingBlockedTransiently(T, 3)`, at any later time                         |
+| Marked at `C + 5D`, still paused: `markBlocked(T)` at `C + 12D + 1`, then resume                      | Sealed; `abandonTrade` still opens, cause 3                                  |
+| `markBlocked(T)` past `expiresAt` with `canAbandon` closed                                            | `TradeExpiredError(T)`                                                       |
+| `expireTrade(T)` at `block.timestamp == C + 604800`                                                   | `TradeNotExpired(T)`                                                         |
+| `expireTrade(T)` at `C + 604801`, unfinalized                                                         | `expired = true`, `finalized = false`                                        |
+| `finalizeTrade` or `recordSubSettlement` after that                                                   | `TradeExpiredError(T)`                                                       |
 
 ### Oracle constraints
 
@@ -888,33 +892,43 @@ Starting from step 2 above unless stated:
 
 The ERC-8262 Foundry suites cover these behaviours: `test/SettlementRegistry.t.sol`, `test/AttestationRatchet.t.sol`, `test/ValidatorChecks.t.sol`, `test/GasBenchmark.t.sol`.
 
-### Anti-structuring harness (target)
+### Anti-structuring harness
 
-Prototype harness `test/research/StructuringAttacks.t.sol` (ERC-8262 `research/anti-structuring` `d666a71`, extended on `research/registry-hardening` and `research/lifecycle`). A `test_attack_*` passes only when the attack is refused; every `test_honest_*` MUST keep working. Jurisdiction 0's threshold is 10000 (v1 whole units); 999999 is another jurisdiction's registered threshold.
+ERC-8262 `test/research/StructuringAttacks.t.sol` at `78eab2c` (from `research/anti-structuring` `d666a71`). A `test_attack_*` passes only when the attack is refused, and asserts the revert selector; every `test_honest_*` MUST keep working. Jurisdiction 0's threshold is 10000 (v1 whole units); 999999 is jurisdiction 1's registered threshold.
+
+| Test                                      | Attack                                                                 | Refused by  | Expected                                                              |
+| ----------------------------------------- | ---------------------------------------------------------------------- | ----------- | --------------------------------------------------------------------- |
+| `test_attack_crossTradeLegReuse`          | One leg attestation backs legs of two trades                           | G1          | `DuplicateSubSettlementProof(firstTrade, proofHash)`                  |
+| `test_attack_tradeIdFrontrun`             | Bob registers Alice's trade first                                      | R1          | Bob's call creates `keccak256(abi.encode(bob, ref))`; Alice registers |
+| `test_attack_foreignThreshold`            | Closing proof at another jurisdiction's higher threshold               | C4          | `ReportingThresholdMismatch(10000, 999999)`                           |
+| `test_attack_patternPredatesLastLeg`      | Closing proof dated between leg 0 and leg 1                            | C2          | `PatternProofPredatesLastLeg`                                         |
+| `test_attack_windowDoesNotCoverLegs`      | Legs over three days, one-hour window                                  | C3          | `PatternWindowTooShort`                                               |
+| `test_attack_moreLegsThanCircuitCapacity` | 17 legs finalized by one proof                                         | R2          | `InvalidSubTradeCount(17)`                                            |
+| `test_attack_invalidatedLegFinalizes`     | A leg invalidated after recording still finalizes the trade            | C7          | `AttestationRevoked`                                                  |
+| `test_attack_revokedLegThenMoreLegs`      | Legs paid after a revoked leg opened the proof-less abandon            | L7          | `TradeUnprovable`                                                     |
+| `test_attack_expireBlocksAbandon`         | A third party expires a trade with a revoked leg to lock out abandon   | L7, check 5 | The subject's abandon succeeds                                        |
+| `test_attack_transientPauseAbandon`       | Abandon during a one-block PATTERN pause unrelated to the trade        | L7          | `ClosingBlockedTransiently`                                           |
+| `test_attack_twoSeparatePausesAbandon`    | Two unrelated pauses, before and after the deadline, joined to abandon | L7, L8      | `ClosingBlockedTransiently`                                           |
+| `test_attack_expiredReadsFinalized`       | Expired trade reads finalized                                          | L5          | `finalized == false`                                                  |
+| `test_attack_patternReuse`                | One closing proof for two trades                                       | Check 3.4   | `PatternProofAlreadyUsed`                                             |
+| `test_attack_wrongAnalysisType`           | VELOCITY proof stands in for STRUCTURING                               | Check 3.11  | `PatternAnalysisTypeMismatch(1, 2)`                                   |
+| `test_attack_unboundSettlementRoot`       | Proof not bound to this trade's legs                                   | C1          | `SettlementRootMismatch`                                              |
+
+Honest flows that MUST pass: `test_honest_twoLegs`, `test_honest_sixteenLegs`, `test_honest_legsOverTwoDays`, `test_honest_secondTradeAfterFinalized`, `test_honest_seventeenLegsAsTwoTrades`, `test_honest_recoverAfterLegFailure`, `test_honest_concurrentTrades`, `test_honest_abandonWhenThresholdRevoked`, `test_honest_finishAfterPauseStraddlesExpiry`.
+
+Target (Not yet implemented), on the prototype branches `research/registry-hardening` and `research/lifecycle`:
 
 | Test                                         | Attack                                                     | Refused by                   | Expected                                                                 |
 | -------------------------------------------- | ---------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------ |
-| `test_attack_crossTradeLegReuse`             | One leg attestation backs legs of two trades               | G1                           | `DuplicateSubSettlementProof(firstTrade, proofHash)`                     |
-| `test_attack_tradeIdFrontrun`                | Bob registers Alice's trade first                          | R1                           | Bob's call creates `keccak256(abi.encode(bob, ref))`; Alice registers    |
-| `test_attack_foreignThreshold`               | Closing proof at another jurisdiction's higher threshold   | C4                           | `ReportingThresholdMismatch(10000, 999999)`                              |
-| `test_attack_patternPredatesLastLeg`         | Closing proof dated between leg 0 and leg 1                | C2                           | `PatternProofPredatesLastLeg`                                            |
-| `test_attack_windowDoesNotCoverLegs`         | Legs over three days, one-hour window                      | C3                           | `PatternWindowTooShort`                                                  |
-| `test_attack_moreLegsThanCircuitCapacity`    | 17 legs finalized by one proof                             | R2                           | `InvalidSubTradeCount(17)`                                               |
 | `test_attack_abandonAndRepeat`               | Fully paid, never finalized, expired, then a new split     | R5                           | `UnresolvedTrade`                                                        |
 | `test_attack_abandonWithoutExpireCall`       | Same, nobody calls `expireTrade`                           | R5 (lazy)                    | `UnresolvedTrade`                                                        |
 | `test_attack_abandonPartialAndRepeat`        | Part-paid splits abandoned ten times                       | R5                           | `UnresolvedTrade` on the second round                                    |
 | `test_attack_abandonWithoutBoundProof`       | Abandon with no proof, then with a proof bound to nothing  | L2, C1, R5                   | `PatternProofRequired`, `SettlementRootMismatch`, then `UnresolvedTrade` |
 | `test_attack_legsOnLiveTradeWhileUnresolved` | Legs keep settling on a live trade while one is unresolved | G3 (SHOULD)                  | `UnresolvedTrade`                                                        |
-| `test_attack_expiredReadsFinalized`          | Expired trade reads finalized                              | L5 (shipped)                 | `finalized == false`                                                     |
-| `test_attack_patternReuse`                   | One closing proof for two trades                           | Shipped 3.4                  | `PatternProofAlreadyUsed`                                                |
-| `test_attack_wrongAnalysisType`              | VELOCITY proof stands in for STRUCTURING                   | Shipped 3.10                 | `PatternAnalysisTypeMismatch(1, 2)`                                      |
-| `test_attack_unboundSettlementRoot`          | Proof not bound to this trade's legs                       | Shipped 3.11                 | `SettlementRootMismatch`                                                 |
 | `test_attack_legsSettleBeforeAnalysis`       | Structured plan, first leg paid without any analysis       | P1 only (OPTIONAL)           | Refused only with `registerTradeWithPlan`                                |
 | `test_attack_analysedSetChosenAfterLegs`     | Closing set swapped after the legs paid                    | C5 (plan proof, v1); V5 (v2) | `PatternTxSetMismatch`; under v2 the proof cannot be made                |
 
-Honest flows that MUST pass: `test_honest_twoLegs`, `test_honest_sixteenLegs`, `test_honest_legsOverTwoDays`, `test_honest_secondTradeAfterFinalized`, `test_honest_seventeenLegsAsTwoTrades`, `test_honest_recoverAfterFailedLeg`, `test_honest_resolveLapsedTrade`, `test_honest_lapsedEmptyTradeDoesNotBlock`, `test_honest_inFlightTradeResumesAfterResolve`, `test_honest_concurrentTrades`.
-
-Not covered by the prototypes, and needed under #38 and #39: the Oracle threshold table (O1-O3), the copy at registration (R3), and `flagUnresolvedTrade` (refused at `expiresAt + RESOLUTION_GRACE`, accepted one second later, permanent flag, block released, `abandonTrade` refused afterwards).
+Target honest flows: `test_honest_resolveLapsedTrade`, `test_honest_lapsedEmptyTradeDoesNotBlock`, `test_honest_inFlightTradeResumesAfterResolve`. Not yet covered: `flagUnresolvedTrade` (refused at `expiresAt + RESOLUTION_GRACE`, accepted one second later, permanent flag, block released, `abandonTrade` refused afterwards). O1-O3, R3 and L7-L8 are covered in `test/SettlementRegistry.t.sol` at `78eab2c`.
 
 Leg chain (v2) circuit tests, `circuits/pattern/src/research.nr` on `research/circuit-binding`. Each attack MUST fail to prove: `test_attack_result_lie`, `test_attack_unrelated_amounts`, `test_attack_unit_rescale`, `test_attack_u64_truncation`, `test_attack_more_legs_than_capacity`, `test_attack_leg_omission`, `test_attack_fake_dilution`, `test_attack_real_dilution`, `test_attack_relabel_into_window`, `test_attack_fractional_truncation`. `test_attack_foreign_threshold` is refused by the prototype's compiled table; under this XIP it is refused by C4. Each honest case MUST prove: `test_honest_two_legs_clean`, `test_honest_sixteen_legs_clean`, `test_honest_structuring_reported`, `test_honest_large_split`, `test_honest_legs_over_two_days`, `test_honest_fractional_amounts`, `test_honest_hundred_legs_clean`. `test_honest_structuring_reported` has no on-chain path: the Oracle refuses `result = false` (`ProofResultNegative`).
 
@@ -922,13 +936,13 @@ Leg chain (v2) circuit tests, `circuits/pattern/src/research.nr` on `research/ci
 
 Pinned to the commits this version was checked against:
 
-- ERC-8262 [`38dd577`](https://github.com/xochi-fi/ERC-8262/tree/38dd577eed9208724498ba91898727393e72780b): [`src/SettlementRegistry.sol`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/src/SettlementRegistry.sol), [`src/interfaces/ISettlementRegistry.sol`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/src/interfaces/ISettlementRegistry.sol), [`test/SettlementRegistry.t.sol`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/test/SettlementRegistry.t.sol), [`circuits/pattern/src/main.nr`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/circuits/pattern/src/main.nr), [`docs/audit/scope.md`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/docs/audit/scope.md).
-- xochi-sdk [`81239c6`](https://github.com/xochi-fi/xochi-sdk/tree/81239c615403561facd0635879df9537abe60b24): [`packages/sdk/src/split.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/split.ts), [`packages/sdk/src/batch-prover.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/batch-prover.ts), [`packages/sdk/src/settlement-registry.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/settlement-registry.ts), [`packages/sdk/docs/onchain.md`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/docs/onchain.md#settlement-splitting-xip-1).
+- ERC-8262 [`78eab2c`](https://github.com/xochi-fi/ERC-8262/tree/78eab2c7e217637aea9b8d54bc73d2efe60a3b48) (#73 squash `b988755`, #76): [`src/SettlementRegistry.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/src/SettlementRegistry.sol), [`src/interfaces/ISettlementRegistry.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/src/interfaces/ISettlementRegistry.sol), [`src/ERC8262Oracle.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/src/ERC8262Oracle.sol), [`src/ERC8262Verifier.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/src/ERC8262Verifier.sol), [`test/SettlementRegistry.t.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/test/SettlementRegistry.t.sol), [`test/research/StructuringAttacks.t.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/test/research/StructuringAttacks.t.sol), [`circuits/pattern/src/main.nr`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/circuits/pattern/src/main.nr), [`docs/INTEGRATION.md`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/docs/INTEGRATION.md), [`docs/audit/scope.md`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/docs/audit/scope.md).
+- xochi-sdk [`81239c6`](https://github.com/xochi-fi/xochi-sdk/tree/81239c615403561facd0635879df9537abe60b24): [`packages/sdk/src/split.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/split.ts), [`packages/sdk/src/batch-prover.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/batch-prover.ts), [`packages/sdk/src/settlement-registry.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/settlement-registry.ts), [`packages/sdk/docs/onchain.md`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/docs/onchain.md#settlement-splitting-xip-1). This SDK version targets the ERC-8262 `38dd577` registry ABI (SDK integration).
 
 Anti-structuring prototypes (research code, not production; each passes its own forge suite). Tracked for production in [ERC-8262 #37](https://github.com/xochi-fi/ERC-8262/issues/37):
 
 - [`research/anti-structuring` `d666a71`](https://github.com/xochi-fi/ERC-8262/tree/d666a719d04454486e41d555563a70132a24a5dd): the shared attack harness.
-- [`research/registry-hardening` `6fa31ca`](https://github.com/xochi-fi/ERC-8262/tree/6fa31ca6b730572d1cd8ae30fc5b2e18d57656bc): R1, R2, G1, C2, C3, a constructor threshold table, and a part-paid release variant ([#38](https://github.com/xochi-fi/ERC-8262/issues/38)).
+- [`research/registry-hardening` `6fa31ca`](https://github.com/xochi-fi/ERC-8262/tree/6fa31ca6b730572d1cd8ae30fc5b2e18d57656bc): R1, R2, G1, C2, C3, a constructor threshold table, and a part-paid release variant ([#38](https://github.com/xochi-fi/ERC-8262/issues/38), now shipped at `78eab2c`).
 - [`research/lifecycle` `62b75af`](https://github.com/xochi-fi/ERC-8262/tree/62b75af8b4c329d9387b3946a3e7879288faa0af): open-trade table, lazy lapse, `abandonTrade`, `isLegAuthorized`, G3, and the plan proof ([#39](https://github.com/xochi-fi/ERC-8262/issues/39)).
 - [`research/circuit-binding` `c25d150`](https://github.com/xochi-fi/ERC-8262/tree/c25d1503e41ed4ce21fdb94df4c15a772e0b4794): the leg chain circuits and registry ([#40](https://github.com/xochi-fi/ERC-8262/issues/40)).
 
@@ -940,11 +954,9 @@ The prototypes differ from this XIP where it chose differently: thresholds come 
 
 Each leg proof carries `submitter` as a public input and the Oracle enforces `submitter == msg.sender`. A copied leg proof cannot be submitted from another address (`SubmitterMismatch`; ERC-8262 `test/ValidatorChecks.t.sol` `test_compliance_revert_submitterMismatch`).
 
-### Trade registration griefing (shipped known issue)
+### Trade registration griefing
 
-The shipped `registerTrade` makes the first caller the subject and never checks the `tradeId` preimage. An attacker who sees a pending `registerTrade` can register the same `tradeId` first. The victim gets `TradeAlreadyExists`, and every retry with a new `tradeId` is exposed the same way. The attacker pays one registration per grief and gains nothing else; the victim loses time, not funds.
-
-R1 closes this by keying trades by `(msg.sender, tradeRef)` (Not yet implemented). Until then, clients MAY submit `registerTrade` through a private transaction channel.
+The `38dd577` registry, still the one deployed on the test chains, makes the first caller the subject and never checks the `tradeId` preimage, so an attacker who sees a pending `registerTrade` can register the same `tradeId` first; the victim loses time, not funds. R1 (shipped at `78eab2c`) closes this by keying trades by `(msg.sender, tradeRef)`. On the `38dd577` registry, clients MAY submit `registerTrade` through a private transaction channel.
 
 ### MEV from trade registration (known issue)
 
@@ -952,13 +964,13 @@ R1 closes this by keying trades by `(msg.sender, tradeRef)` (Not yet implemented
 
 Mitigation options: submit all legs in one `submitComplianceBatch` and settle them in as few blocks as possible; settle on a shielded venue; register through a private transaction channel. Emitting only a commitment, or registering after the legs, needs a contract change (not implemented; registering after the legs also conflicts with `AttestationPredatesTrade`).
 
-### One attestation backing legs of several trades (shipped known issue)
+### One attestation backing legs of several trades
 
-Shipped duplicate-leg tracking is per trade (`_usedLegProofs[tradeId]`), so one compliance attestation can back a leg in each of several trades with the same subject and jurisdiction. G1 closes this (Not yet implemented).
+The `38dd577` registry tracks duplicate legs per trade, so one compliance attestation can back a leg in each of several trades with the same subject and jurisdiction. G1 (shipped at `78eab2c`) closes this.
 
 ### Partial settlement abandonment
 
-Shipped: a trade with M < N recorded legs stays open until `expiresAt` (7 days); anyone can then call `expireTrade`, which sets `expired`, and nothing stops the subject opening the next split. Under the target, a lapsed trade with a recorded leg blocks the subject's registrations (R5), and with G3 its live legs, until the subject abandons it with a STRUCTURING proof bound to the recorded legs (L2) or anyone flags it after `RESOLUTION_GRACE` (L3). Either outcome is public, and neither sets `finalized`.
+Shipped: a trade with M < N recorded legs stays open until `expiresAt`; anyone can then call `expireTrade`, which sets `expired`, and nothing stops the subject opening the next split. Under the target, a lapsed trade with a recorded leg blocks the subject's registrations (R5), and with G3 its live legs, until the subject abandons it with a STRUCTURING proof bound to the recorded legs (L2) or anyone flags it after `RESOLUTION_GRACE` (L3). Either outcome is public, and neither sets `finalized`.
 
 ### Oracle attestation overwrite
 
@@ -966,17 +978,31 @@ Each leg overwrites the subject's typed slot `(subject, jurisdictionId, proofTyp
 
 ### Leg revocation after recording
 
-As shipped, `finalizeTrade` does not re-check recorded legs, so a trade with a revoked leg can read `finalized`. C7 closes this. Until then, consumers that rely on every leg SHOULD check `ERC8262Oracle.isAttestationRevoked(proofHash)` for each recorded leg. `isAttestationValid` is unsuitable: it also fails on expiry, and leg attestations expire after 24 hours while a trade lasts up to 7 days.
+`finalizeTrade` re-checks every recorded leg (C7, shipped), so a trade with a revoked leg cannot read `finalized`; it is abandoned without a proof (L7 cause 1) and no further leg records (`TradeUnprovable`). On the `38dd577` registry, consumers that rely on every leg SHOULD check `ERC8262Oracle.isAttestationRevoked(proofHash)` for each recorded leg. `isAttestationValid` is unsuitable: it also fails on expiry, and leg attestations expire after 24 hours while a trade lasts at least 7 days.
+
+### Governance blocks (L7, L8)
+
+Every guardian or registrar action that blocks PATTERN proofs or revokes the copied threshold stops legs on every open split in the affected scope and, if it spans a deadline, can let subjects close trades without analysis. The registry admits the proof-less abandon only for a block it observed continuously across the deadline (resume counters), but liveness depends on keepers: the L8 duties are normative and the L8 residuals stand. Governance SHOULD NOT revoke a threshold that open trades still carry, and SHOULD keep pauses that affect PATTERN short. A keeper that marks on a subject's behalf cannot hurt it: marking only extends the deadline (bounded by `MAX_TRADE_LIFETIME`) and records an observation the registry re-checks.
 
 ### Gas
 
-The Oracle's own benchmark puts 10 batched compliance proofs at about 24.0M gas (`ERC8262Oracle.sol` `MAX_BATCH_SIZE` note, `test_gas_batch_atMaxSize_fitsBlockGasTarget`), about 2.4M per proof. A 100-leg trade therefore costs about 240M gas in leg submissions, at least 10 transactions, plus 100 `recordSubSettlement` calls, the PATTERN proof and `finalizeTrade`. The cost falls on the subject, not on other users.
+Measured at ERC-8262 `78eab2c` as whole-transaction gas: execution gas from `vm.lastCallGas()` under `forge test --isolate` (each call a separate transaction, cold state), plus 21,000 intrinsic, plus calldata at 4 gas per zero byte and 16 per non-zero byte. Oracle calls use the real UltraHonk fixtures (`test/Integration.t.sol`, `test/GasBenchmark.t.sol`); registry calls use the `test/SettlementRegistry.t.sol` fixtures against a real Oracle and router.
 
-Target overhead, from the prototypes (registry calls only, excluding Oracle submissions; shipped baseline 527,508 gas for 2 legs and 2,757,190 for 16): the registry rules added 34,466 and 37,016 gas; the lifecycle prototype, including the plan proof check and G3, totalled 667,147 and 3,034,431. ERC-8262 #73 (open, #38 with C7) measures 585,202 and 3,094,231; C7 costs about 18.7k gas per leg. A plan proof adds a 2,969,089-gas PATTERN submission. v2 adds about 4.3k gas per leg submission.
+| Call                                   | Gas                                                                       |
+| -------------------------------------- | ------------------------------------------------------------------------- |
+| `submitCompliance`, 0x01 / 0x07 / 0x09 | 3,383,964 / 3,470,074 / 3,634,995 (0x09: 2 of 5 signer slots)             |
+| `submitCompliance`, PATTERN            | 3,126,122                                                                 |
+| `registerTrade`                        | 166,375                                                                   |
+| `recordSubSettlement`                  | 179,468 leg 1; 237,092 leg 2 (205,754 legs 3 onwards; 210,384 leg 2 of 2) |
+| `finalizeTrade`                        | 144,811 at N = 2, 302,386 at N = 16 (about 122,300 + 11,260 per leg)      |
+| `markBlocked` first / repeat / seal    | 123,177 / 106,047 / 106,273                                               |
+| `abandonTrade` (sealed, no proof)      | 97,433                                                                    |
+
+Leg 2 of a trade with more than 2 legs writes the leg revocation cache, after which leg `k` does not re-scan legs `0..k-1` unless a revocation counter moved; a moved counter costs a cold `isAttestationRevoked` call per recorded leg. Registry calls total 701,038 gas for 2 legs and 3,765,877 for 16. A 16-leg 0x01 trade costs about 54.1M gas in leg submissions (16 transactions, or 2 `submitComplianceBatch` calls; 10 batched proofs are about 24.0M, `test_gas_batch_atMaxSize_fitsBlockGasTarget`), plus the registry calls and a PATTERN submission. The cost falls on the subject, not on other users. A plan proof adds a PATTERN submission and about 60.6k registry gas (lifecycle prototype). v2 adds about 4.3k gas per leg submission (prototype).
 
 ### Structuring risk
 
-Under the target, a registered split closes only with a STRUCTURING proof bound to its recorded legs, dated after the last leg, covering the whole trade and using the jurisdiction's threshold, unless governance blocks closing (L7), and a split that lapses with paid legs blocks its subject until it is abandoned or publicly flagged. These residual risks remain:
+Under these rules, a registered split closes only with a STRUCTURING proof bound to its recorded legs, dated after the last leg, covering the whole trade and using the jurisdiction's threshold, unless governance blocks closing (L7), and a split that lapses with paid legs blocks its subject until it is abandoned or publicly flagged. These residual risks remain:
 
 1. **Analysis honesty before v2.** Until the leg chain ships, the closing proof's amounts are private, unsigned prover inputs. The v1 rules fix when and against what a proof is presented, not what it analyzed; a subject who lies passes all of them.
 2. **Committed versus paid amount.** v2 binds the analysis to the amount each leg's compliance proof committed, not to the value that moved. Closing that needs the settlement-layer check in V8, which nothing in this XIP performs.
@@ -986,7 +1012,7 @@ Under the target, a registered split closes only with a STRUCTURING proof bound 
 6. **Unsplit and unregistered trades.** Trades at or below `splitThreshold`, and legs a venue executes without the registry, are not checked. `isLegAuthorized` helps only at venues that call it.
 7. **Separate trades.** Each trade is analyzed alone, so several trades each below the threshold pass. That needs history across a subject's trades.
 8. **Jurisdiction choice.** The subject picks `jurisdictionId`, so the most lenient supported threshold applies. That needs a jurisdiction credential bound to the subject.
-9. **Abandonment and flag rate.** A subject can close part-paid trades with `abandonTrade`, or let up to `MAX_OPEN_TRADES` trades lapse and be flagged every 37 days. Each outcome is public (`TradeAbandoned`, `TradeAbandonedUnprovable`, `TradeFlaggedUnresolved`, `flaggedTradeCount`), not prevented. An abandon proof asserts no structuring, so abandonment discloses nothing. Under L7, a trade whose leg a guardian revoked closes without any proof and is not flagged.
+9. **Abandonment and flag rate.** A subject can close part-paid trades with `abandonTrade`, or let up to `MAX_OPEN_TRADES` trades lapse and be flagged every 37 days. Each outcome is public (`TradeAbandoned`, `TradeAbandonedUnprovable`, `TradeFlaggedUnresolved`, `flaggedTradeCount`), not prevented. An abandon proof asserts no structuring, so abandonment discloses nothing. Under L7, a trade whose leg a guardian revoked, or that a governance block held across its deadline, closes without any proof and is not flagged.
 10. **Analysis after payment.** The closing analysis runs after the legs pay unless the OPTIONAL plan proof is used, and under v1 that proof analyzes a prover-chosen set.
 
 ### Information leakage from split count
@@ -1005,7 +1031,7 @@ If proving fails at leg K, `proveBatch` throws and the K legs already proved are
 - `ProofTimestampNotMonotonic`: a later-stamped compliance proof was submitted for the same key first (a re-proved leg, another split, or an unsplit trade). Re-prove this and every remaining leg.
 - In a batch, one failing entry reverts the whole batch. No leg in it is recorded; the batch can be re-sent unchanged while the proofs are fresh.
 
-Recorded legs are unaffected. If the trade cannot be completed before `expiresAt`, it expires.
+Recorded legs are unaffected. If the trade cannot be completed by `expiresAt`, it lapses.
 
 ### Oracle config update between legs
 
@@ -1023,11 +1049,11 @@ Under the target, R4 and R5 add per-subject contention in the registry: one subj
 
 ### Oracle threshold change mid-trade
 
-The threshold is copied at registration (R3), so a later `registerReportingThreshold(jurisdictionId, threshold)` affects only later trades. If governance removes the copied value from the Oracle's registered-threshold set while a trade is open, every PATTERN proof at that value fails Oracle validation (`InvalidReportingThreshold`), so the trade cannot be finalized; the subject abandons it without a proof (L7) and it is not flagged. Governance SHOULD NOT revoke a threshold that open trades still carry.
+The threshold is copied at registration (R3), so a later `registerReportingThreshold(jurisdictionId, threshold)` affects only later trades. If governance revokes the copied value while a trade is open, every PATTERN proof at it fails Oracle validation (`InvalidReportingThreshold`) and no leg records (`TradeUnprovable(tradeId, 2)`). Once the jurisdiction points at another registered value (a completed rotation), the subject abandons without a proof at once; otherwise keepers mark the trade (L8), and the subject finishes if the value is re-registered before the extended `expiresAt`, or abandons after it if the block held. The trade is not flagged while a cause holds. Governance SHOULD NOT revoke a threshold that open trades still carry.
 
 ### Lapse with paid legs
 
-If the subject misses `expiresAt` (outage, lost key), the trade blocks the subject's registrations (R5). The subject resolves it with `abandonTrade` and a STRUCTURING proof bound to the recorded legs, any time before `expiresAt + RESOLUTION_GRACE`. After that, anyone flags it; the flag is permanent and the block is released. A lost key leaves the trade to be flagged.
+If the subject misses `expiresAt` (outage, lost key), the trade blocks the subject's registrations (R5). The subject resolves it with `abandonTrade` and a STRUCTURING proof bound to the recorded legs, any time before `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. After that, anyone flags it; the flag is permanent and the block is released. A lost key leaves the trade to be flagged.
 
 ### Sequential leg proving (v2)
 
@@ -1040,6 +1066,7 @@ Each v2 leg proof extends the previous leg's link, so legs are proved and record
 - 2026-11-12: Re-merged as `XIPS/xip-1.md`, Draft -> Review, PR #4. Text unchanged from PR #1, so it predated the ERC-8262 audit fixes H-1, H-2 and M-1 in the shipped code.
 - 2026-12-08: Review, amended in place: resynced to shipped ERC-8262 `38dd577` and xochi-sdk `81239c6` after a three-reviewer audit; `discussions-to` moved to #6; `requires: 0` removed. PR #9.
 - 2026-12-08: Review, amended in place: added the anti-structuring target design as normative and Not yet implemented (Oracle threshold table, registry and lifecycle rules with an abandon-and-flag path, finalize-time leg revocation check, OPTIONAL plan proof, REQUIRED v2 leg chain); tracked in ERC-8262 #37. PR #9.
+- 2026-12-14: Review, amended in place: resynced to ERC-8262 `78eab2c` (#73 and #76 merged). O1-O3, R1-R3, G1, G2, C1-C4, C7 and the L7 proof-less abandon are shipped; L7 rewritten (transient causes, resume counters, `canAbandon`, seal) and L8 added (`markBlocked`, normative keeper duties and residuals); `MAX_SUB_TRADES = 16` with a MUST cap for split planners; gas recomputed as whole-transaction gas. PR #10.
 
 ## Copyright
 
