@@ -26,7 +26,7 @@ XIP-1's `SplitConfig` controls how many legs a trade splits into. It does not co
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 ([RFC 2119](https://www.rfc-editor.org/rfc/rfc2119), [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174)) when, and only when, they appear in all capitals, as shown here.
 
-Code references are to xochi-sdk `81239c6` (`packages/sdk/src/`), ERC-8262 `38dd577` (`src/`) and xochi `d5ba307` (`packages/worker-lib/src/`); see Reference Implementation.
+Code references are to xochi-sdk `81239c6` (`packages/sdk/src/`), ERC-8262 `78eab2c` (`src/`) and xochi `d5ba307` (`packages/worker-lib/src/`); see Reference Implementation.
 
 ### Implementation status
 
@@ -43,6 +43,8 @@ Code references are to xochi-sdk `81239c6` (`packages/sdk/src/`), ERC-8262 `38dd
 | `maxTotalDeviationBps`, `referenceOut`, `checkTotalDeviation`     | Not yet implemented |                                                                                             |
 | `legProofType` and the jurisdiction check                         | Not yet implemented | `proveBatch` and `provePlan` produce no 0x07 or 0x09 legs                                   |
 | `settlementRegistry`; no N >= 2 plan without a registry           | Not yet implemented | `SettlementRegistryClient` throws on the zero address                                       |
+| `splitConfig.maxSubTrades <= 16` (XIP-1 `MAX_SUB_TRADES`)         | Not yet implemented | `planSplit` accepts 100; the registry reverts above 16                                      |
+| Registry ABI of ERC-8262 `78eab2c`; L8 keeper duties (rule 9)     | Not yet implemented | `SettlementRegistryClient` targets the `38dd577` ABI (xochi-sdk #390)                       |
 | Per-leg slippage check                                            | Caller-enforced     | SDK validates the range only                                                                |
 | Server refuses shielded below score 50                            | Not yet implemented | `quote-settlement-options.ts` only advertises it (see Trust boundaries)                     |
 
@@ -56,7 +58,7 @@ planExecution()                     execution-orchestrator.ts, synchronous, pure
 then, per leg, by the caller:       prove, submitCompliance, settle on venue, recordSubSettlement
 ```
 
-The `SettlementRegistry`, `ERC8262Oracle` and `ERC8262Verifier` contracts are unmodified. Venue choice is not recorded on-chain.
+This XIP changes no contract. Venue choice is not recorded on-chain.
 
 ### ExecutionConfig
 
@@ -97,19 +99,20 @@ interface ExecutionConfig {
 // legProofType defaults to 0x09 in US, SG and UAE, 0x01 elsewhere.
 ```
 
-| Parameter                | Default          | Constraint                                                       | Enforced by                                                                    |
-| ------------------------ | ---------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `maxGasUnits`            | 0 (unlimited)    | MUST be >= 0                                                     | SDK (`maxGasBudget >= 0` today)                                                |
-| `maxSlippagePerSubTrade` | 50               | MUST be an integer in [1, 10000]                                 | SDK checks the range; integer and NaN not checked                              |
-| `maxTotalDeviationBps`   | 100              | MUST be an integer in [1, 10000]                                 | Not yet implemented                                                            |
-| `diffusionWindow`        | 0 (immediate)    | MUST be finite, >= 0 and <= `MAX_DIFFUSION_WINDOW`               | SDK (`scheduleDiffusion` for finite and >= 0); upper bound Not yet implemented |
-| `venuePreference`        | `["public"]`     | MUST be non-empty, known `VenueId`s only                         | SDK (`assignVenues`)                                                           |
-| `legProofType`           | per jurisdiction | MUST be accepted by the jurisdiction (XIP-1 Oracle constraint 6) | Oracle; SDK check Not yet implemented                                          |
-| `settlementRegistry`     | zero address     | MUST be non-zero when N >= 2                                     | Not yet implemented                                                            |
+| Parameter                  | Default          | Constraint                                                       | Enforced by                                                                    |
+| -------------------------- | ---------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `maxGasUnits`              | 0 (unlimited)    | MUST be >= 0                                                     | SDK (`maxGasBudget >= 0` today)                                                |
+| `maxSlippagePerSubTrade`   | 50               | MUST be an integer in [1, 10000]                                 | SDK checks the range; integer and NaN not checked                              |
+| `maxTotalDeviationBps`     | 100              | MUST be an integer in [1, 10000]                                 | Not yet implemented                                                            |
+| `diffusionWindow`          | 0 (immediate)    | MUST be finite, >= 0 and <= `MAX_DIFFUSION_WINDOW`               | SDK (`scheduleDiffusion` for finite and >= 0); upper bound Not yet implemented |
+| `venuePreference`          | `["public"]`     | MUST be non-empty, known `VenueId`s only                         | SDK (`assignVenues`)                                                           |
+| `legProofType`             | per jurisdiction | MUST be accepted by the jurisdiction (XIP-1 Oracle constraint 6) | Oracle; SDK check Not yet implemented                                          |
+| `settlementRegistry`       | zero address     | MUST be non-zero when N >= 2                                     | Not yet implemented                                                            |
+| `splitConfig.maxSubTrades` | 10               | MUST be <= 16 (XIP-1 `MAX_SUB_TRADES`)                           | Registry (`InvalidSubTradeCount`); SDK Not yet implemented                     |
 
-`MAX_DIFFUSION_WINDOW = TRADE_TTL - MAX_PROOF_AGE = 604800 - 3600 = 601200` seconds, from `SettlementRegistry.sol` (`TRADE_TTL = 7 days`) and `ERC8262Oracle.sol` (`MAX_PROOF_AGE = 1 hours`). It leaves one hour after the last scheduled leg to record it and to prove, submit and finalize the pattern proof before the trade expires.
+`MAX_DIFFUSION_WINDOW = TRADE_TTL - MAX_PROOF_AGE = 604800 - 3600 = 601200` seconds, from `SettlementRegistry.sol` (`TRADE_TTL = 7 days`) and `ERC8262Oracle.sol` (`MAX_PROOF_AGE = 1 hours`). It leaves one hour after the last scheduled leg to record it and to prove, submit and finalize the pattern proof before the unextended `expiresAt`; only `markBlocked` (XIP-1 L8) moves `expiresAt` later.
 
-`planExecution` MUST validate the config before returning a plan, and therefore before any proof is generated. It MUST throw if `config` has a `maxGasBudget` key (a caller still using the old name would otherwise get an unlimited budget), if the jurisdiction refuses `legProofType`, or if N >= 2 and `settlementRegistry` is zero.
+`planExecution` MUST validate the config before returning a plan, and therefore before any proof is generated. It MUST throw if `config` has a `maxGasBudget` key (a caller still using the old name would otherwise get an unlimited budget), if the jurisdiction refuses `legProofType`, if `splitConfig.maxSubTrades > 16`, or if N >= 2 and `settlementRegistry` is zero.
 
 ### Gas model
 
@@ -128,16 +131,16 @@ N >= 2:  total = overhead(N) + sum(venueGas[i])
 
 Overhead defaults (Not yet implemented as `DEFAULT_OVERHEAD_GAS`; callers MUST be able to override them through `VenueConstraints.overheadGas`):
 
-| Field                 | Default                                              | Source                                                                                                                                                       |
-| --------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `submitCompliance`    | 3,227,000 (0x01), 3,306,000 (0x07), 3,457,000 (0x09) | ERC-8262 `Integration.t.sol` `test_realProof_compliance*_submitAndCheck`: 3,226,480, 3,305,058, 3,456,705 (0x09: 2 of 5 signer slots), real UltraHonk proofs |
-| `recordSubSettlement` | 150,000                                              | 149,179 for a leg after the first                                                                                                                            |
-| `registerTrade`       | 117,000                                              | 116,073                                                                                                                                                      |
-| `submitPattern`       | 2,970,000                                            | `GasBenchmarkTest:test_gas_submitCompliance_PATTERN` 2,969,089                                                                                               |
-| `finalizeTradeBase`   | 109,000                                              | 113,091 at N = 2, 147,721 at N = 16, 355,653 at N = 100                                                                                                      |
-| `finalizeTradePerLeg` | 2,500                                                | about 2,475 per leg, a cold read of each leg's `proofHash`                                                                                                   |
+| Field                 | Default                                              | Source (ERC-8262 `78eab2c`)                                                                                |
+| --------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `submitCompliance`    | 3,231,000 (0x01), 3,310,000 (0x07), 3,461,000 (0x09) | `Integration.t.sol` real UltraHonk fixtures: 3,230,404, 3,309,014, 3,460,671 (0x09: 2 of 5 signer slots)   |
+| `recordSubSettlement` | 186,000                                              | Mean per leg, highest at N = 3 (185,214); 157,252 leg 1, 214,864 leg 2, 183,526 later legs (XIP-1 Gas)     |
+| `registerTrade`       | 146,000                                              | 145,251 with an all-non-zero `tradeRef` (144,891 with the fixture `tradeRef`)                              |
+| `submitPattern`       | 2,973,000                                            | `GasBenchmark.t.sol` PATTERN fixture: 2,972,966                                                            |
+| `finalizeTradeBase`   | 99,000                                               | 120,675 at N = 2, 278,274 at N = 16, linear in N: 120,675 - 2 \* 11,257 = 98,161                           |
+| `finalizeTradePerLeg` | 11,300                                               | about 11,257 per leg: a cold read of each leg's `proofHash` and its `isAttestationRevoked` call (XIP-1 C7) |
 
-Each default is whole-transaction gas (execution, 21,000 intrinsic and calldata) at ERC-8262 `38dd577` with cold state, rounded up to the next 1,000 (per leg: 100). Oracle calls are measured with `forge test --isolate`, registry calls with `vm.cool` on the registry, Oracle and router before each call. `submitCompliance` uses the figure for `legProofType`; a subject's first submission writes fresh slots, so later legs cost less. The defaults are provisional until ERC-8262 #38: its PR #73 (open) measures `registerTrade` at 145,074 gas and adds about 18.7k gas per leg to `finalizeTrade` (XIP-1 C7). With these defaults `overhead(N) = 3,196,000 + 3,379,500 * N` for 0x01 and `3,196,000 + 3,609,500 * N` for 0x09.
+Each default is whole-transaction gas, rounded up to the next 1,000 (per leg: 100): `gasTotalUsed` from `vm.lastCallGas()` under `forge test --isolate` (each call its own transaction, cold state), which already includes the 21,000 intrinsic and calldata gas. Registry calls use the `SettlementRegistry.t.sol` fixtures against a real Oracle and router. `submitCompliance` uses the figure for `legProofType`; a subject's first submission writes fresh slots, so later legs cost less. `recordSubSettlement` assumes no revocation counter moves during the trade: an `invalidateAttestation` or verifier-version revocation, on any subject, between two legs makes the next leg re-check every earlier leg with a cold `isAttestationRevoked` call (XIP-1 Gas), and the N = 3 default has only 2,358 gas of margin. Callers who need a hard bound SHOULD add per-leg headroom through `overheadGas`. The overhead excludes `markBlocked` and a proof-less `abandonTrade` (XIP-1 Gas), which a trade needs only under a governance block. With these defaults `overhead(N) = 3,218,000 + 3,428,300 * N` for 0x01, `3,218,000 + 3,507,300 * N` for 0x07 and `3,218,000 + 3,658,300 * N` for 0x09.
 
 Venue gas defaults, shipped as `DEFAULT_GAS_ESTIMATES` (`venue-router.ts`):
 
@@ -147,7 +150,7 @@ Venue gas defaults, shipped as `DEFAULT_GAS_ESTIMATES` (`venue-router.ts`):
 | stealth  | 150,000     |
 | shielded | 400,000     |
 
-These are unmeasured reference values for the venue settlement transaction only. Callers SHOULD pass current estimates in `VenueConstraints.gasEstimates`. At N = 5 with 0x01 the overhead is 20,093,500 gas; venue choice moves the total by at most 5 * 335,000 = 1,675,000.
+These are unmeasured reference values for the venue settlement transaction only. Callers SHOULD pass current estimates in `VenueConstraints.gasEstimates`. At N = 5 with 0x01 the overhead is 20,359,500 gas; venue choice moves the total by at most 5 \* 335,000 = 1,675,000.
 
 ### Privacy Model
 
@@ -283,24 +286,24 @@ async function provePlan(
 
 ### Execution flow
 
-**N == 1.** `planSplit` returns one leg when `totalAmount <= splitThreshold` or when no split meets `minSubTradeSize`. The caller MUST NOT call `registerTrade`: the registry requires `subTradeCount` in [2, 100] and reverts `InvalidSubTradeCount(1)` (contract-enforced). The caller proves and submits the single leg directly to its venue, with T0 the time `planExecution` returned. No registry entry exists and this flow needs no pattern proof.
+**N == 1.** `planSplit` returns one leg when `totalAmount <= splitThreshold` or when no split meets `minSubTradeSize`. The caller MUST NOT call `registerTrade`: the registry requires `subTradeCount` in [2, 16] and reverts `InvalidSubTradeCount(1)` (contract-enforced). The caller proves and submits the single leg directly to its venue, with T0 the time `planExecution` returned. No registry entry exists and this flow needs no pattern proof.
 
 **N >= 2.**
 
 1. Caller calls `planExecution` and records `referenceOut`.
-2. Caller calls `registry.registerTrade(tradeId, jurisdictionId, N)`. T0 for `targetTimestamp` is the block time of this call. Leg attestations submitted before it revert at record time (`AttestationPredatesTrade`, contract-enforced).
+2. Caller calls `tradeId = registry.registerTrade(tradeRef, jurisdictionId, N)`, with `tradeRef` the plan's `tradeId` (XIP-1 R1), and takes the on-chain `tradeId` from the return value or the `TradeRegistered` log. T0 for `targetTimestamp` is the block time of this call. Leg attestations submitted before it revert at record time (`AttestationPredatesTrade`, contract-enforced).
 3. For each leg i, in index order, at or after `targetTimestamp_i`:
-   1. Pre-leg checks (rules 5-7 below). If any fails, take the re-plan or abort path.
+   1. Pre-leg checks (rules 5, 6, 7 and 9 below). If any fails, take the re-plan, wait or abort path.
    2. Generate the leg's compliance proof now (just in time) in `legProofType` (`prover.proveCompliance`, `proveComplianceSigned` or `proveComplianceMultiSigned`), dated from the chain head (`chainProofTimestamp`). For 0x09, at least the jurisdiction's floor of providers sign the leg's payload first.
    3. `oracle.submitCompliance(jurisdictionId, proofType, proof, publicInputs, providerSetHash)` to obtain `proofHash`.
    4. Settle the leg's value transfer on its assigned venue.
    5. `registry.recordSubSettlement(tradeId, i, proofHash)`.
-4. Generate and submit a pattern proof (0x03) per XIP-1, bound to `computeSettlementRoot(tradeId)`.
+4. Generate and submit a pattern proof (0x03) per XIP-1 (C1 to C4): bound to `computeSettlementRoot(tradeId)`, at the trade's copied `reportingThreshold`, dated at or after `lastSettledAt`, with `time_window` reaching back to `createdAt`.
 5. `registry.finalizeTrade(tradeId, patternProofHash, patternPublicInputs)`.
 
 **Rules:**
 
-1. Every `recordSubSettlement` and the `finalizeTrade` MUST be mined by `createdAt + TRADE_TTL`; after that they revert `TradeExpiredError` (contract-enforced). `diffusionWindow <= MAX_DIFFUSION_WINDOW` keeps the schedule one hour inside that limit.
+1. Every `recordSubSettlement` and the `finalizeTrade` MUST be mined by `expiresAt` (`createdAt + TRADE_TTL` unless `markBlocked` extended it; read it from `getSettlement`); after that they revert `TradeExpiredError` (contract-enforced). `diffusionWindow <= MAX_DIFFUSION_WINDOW` keeps the schedule one hour inside that limit.
 2. `submitCompliance` MUST land within `MAX_PROOF_AGE` (3600 s) of the proof's timestamp; the Oracle reverts `ProofTimestampStale` otherwise (Oracle-enforced). When `diffusionWindow > 0`, each leg's proof MUST be generated just before its submission (step 3.2). When `diffusionWindow == 0`, `provePlan` MAY prove all legs up front; re-proving leg k then also requires re-proving every later leg (rule 4). This XIP picks just-in-time proving per leg over bounding `diffusionWindow` by the proof age; see Rationale.
 3. A proof timestamp MUST NOT be in the future of the target chain; the Oracle reverts `ProofTimestampInFuture`. `chainProofTimestamp` dates proofs from the chain head.
 4. Compliance proof timestamps MUST be non-decreasing in submission order per (subject, jurisdiction); the Oracle ratchets on them and reverts `ProofTimestampNotMonotonic` (Oracle-enforced). Callers MUST therefore submit compliance proofs for one (subject, jurisdiction) in the order they were generated, across all of their trades, and the legs of one trade in index order. Two concurrent split trades by the same subject in the same jurisdiction MUST NOT interleave proving and submission.
@@ -308,17 +311,16 @@ async function provePlan(
 6. **Total deviation.** Let `E_i = referenceOut * amount_i / totalAmount` (integer division), `R_i` the output actually received for settled leg i, and `Q_k` the minimum output quoted for leg k. Before leg k the caller MUST check `(sum over i < k of (E_i - R_i) + (E_k - Q_k)) * 10000 <= maxTotalDeviationBps * referenceOut`. If it fails, leg k MUST NOT be submitted and the caller MUST abort the remaining legs. Caller-enforced with `checkTotalDeviation(plan, received, quote)`, where `received` holds `R_0 .. R_(k-1)` and `quote` is `Q_k`; it returns whether leg k passes (Not yet implemented).
 7. **Venue and budget.** Before leg k the caller MUST re-check that the current trust score still qualifies the leg's venue and that the remaining venue budget covers the remaining legs at current `gasEstimates`. If not, the caller MUST re-plan or abort; it MUST NOT submit the leg to a venue the score no longer qualifies for.
 8. The trade cannot be resized after `registerTrade`: `subTradeCount` is fixed on-chain.
+9. **Governance blocks.** Before each leg and before finalizing, the caller MUST read `unprovableCause(tradeId)`. On a non-zero cause, or a `TradeUnprovable` revert, it MUST NOT submit further legs, and it or its keeper MUST perform the XIP-1 L8 keeper duties: call `markBlocked(tradeId)` at once and again after every resume while a cause holds, and after `expiresAt` seal in the first block in which `canAbandon(tradeId)` is open. If the cause lifts by `expiresAt`, the caller resumes at step 3 with the extended `expiresAt` (re-proving legs whose attestations expired). If `canAbandon` opens, the caller calls `abandonTrade(tradeId, 0, "")`. The XIP-1 L8 residuals apply: an unmarked block, or a resume after `expiresAt` before the seal, leaves the trade to expire unclosed.
 
 **Re-plan.** Call `assignVenues(remainingLegs, venuePreference, freshConstraints, remainingVenueBudget)`, where `remainingVenueBudget` is the plan's `venueBudget` minus the venue gas of legs already settled. The result keeps the leg count and amounts, so the registry is unaffected (it does not know venues). Keep the existing `targetTimestamp`s. If `assignVenues` throws, abort. The SDK does not perform this step for the caller.
 
-**Abort (shipped registry).** Stop submitting legs. Settled legs are not reversed. The trade cannot be finalized; after `createdAt + TRADE_TTL` anyone can call `expireTrade`, which sets `expired`, never `finalized`. A new trade for the unsettled remainder needs a new `tradeId`.
+**Abort.** Stop submitting legs. Settled legs are not reversed. Without an open L7 abandon the trade cannot be closed on the ERC-8262 `78eab2c` registry: after `expiresAt` anyone can call `expireTrade`, which sets `expired`, never `finalized`. A new trade for the unsettled remainder needs a new `tradeRef`.
 
-**Under the XIP-1 target** (Not yet implemented; ERC-8262 #38, #39):
+**Under the XIP-1 target** (Not yet implemented; ERC-8262 #39):
 
-- `ExecutionPlan.tradeId` becomes `tradeRef`. The on-chain `tradeId` is `registerTrade`'s return value (or the `TradeRegistered` log), known only after inclusion.
 - Pre-leg checks (rule 7) MUST also require `isLegAuthorized(tradeId, i)` (XIP-1 L6).
-- Abort with a recorded leg MUST call `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` with a STRUCTURING proof bound to the recorded legs (XIP-1 L2) before `expiresAt + RESOLUTION_GRACE`. Otherwise the trade blocks the subject (R5, G3) and is then publicly flagged (L3). With no leg recorded the caller MAY abandon or let the trade lapse.
-- A revoked leg blocks `finalizeTrade` (C7). In that case, or when another XIP-1 L7 cause holds, the caller calls `abandonTrade` without a proof, and the trade is not flagged.
+- Abort with a recorded leg MUST call `abandonTrade(tradeId, patternProofHash, patternPublicInputs)` with a STRUCTURING proof bound to the recorded legs (XIP-1 L2) before `min(expiresAt + RESOLUTION_GRACE, createdAt + 90 days)`. Otherwise the trade blocks the subject (R5, G3) and is then publicly flagged (L3), unless an XIP-1 L7 cause 2 or 3 holds (L9). With no leg recorded the caller MAY abandon or let the trade lapse.
 
 ### SDK exports
 
@@ -359,7 +361,9 @@ Not yet implemented: `DEFAULT_OVERHEAD_GAS`, `type OverheadGas` and `checkTotalD
 | Feasibility reserve; overhead in the budget               | SDK, Not yet implemented                                                               |
 | 12 s spacing, timestamps inside the window, index order   | SDK                                                                                    |
 | `diffusionWindow <= MAX_DIFFUSION_WINDOW`                 | Not yet implemented (SDK); registry expiry reverts late legs                           |
-| N == 1 skips the registry                                 | Contract (`InvalidSubTradeCount`)                                                      |
+| N == 1 skips the registry; N <= 16                        | Contract (`InvalidSubTradeCount`)                                                      |
+| No leg recorded while an XIP-1 L7 cause holds             | Contract (`TradeUnprovable`)                                                           |
+| Marking and sealing governance blocks (rule 9)            | Caller or keeper (MUST); contract checks continuity                                    |
 | Leg proof age, future timestamps, ratchet                 | Oracle (`ProofTimestampStale`, `ProofTimestampInFuture`, `ProofTimestampNotMonotonic`) |
 | Leg proof is a compliance type, unused, post-registration | Contract (`recordSubSettlement`)                                                       |
 | `provePlan` not used when `diffusionWindow > 0`           | Caller; nothing enforces it                                                            |
@@ -424,7 +428,7 @@ The earlier title was "Adaptive Settlement Controls". Nothing in the shipped cod
 
 ## Backwards Compatibility
 
-- No contract changes: `SettlementRegistry`, `ERC8262Oracle` and `ERC8262Verifier` are unmodified.
+- No contract changes. The SDK MUST follow the ERC-8262 `78eab2c` registry ABI (XIP-1 Backwards Compatibility).
 - XIP-1's `SplitConfig`, `planSplit` and `proveBatch` are unmodified.
 - Against shipped `@xochi/sdk` 0.10.0:
   - Renaming `maxGasBudget` to `maxGasUnits` and adding overhead is breaking. Callers MUST raise budgets by `overhead(N)` when migrating.
@@ -435,7 +439,7 @@ The earlier title was "Adaptive Settlement Controls". Nothing in the shipped cod
 
 ## Test Cases
 
-Amounts are in wei. `D = DEFAULT_GAS_ESTIMATES`; overheads use the default overhead table, `overhead(5) = 20,093,500` (EU, `jurisdictionId = 0`, `legProofType = 0x01`). Unless stated, `totalAmount = 450e18 + 3`, default `SplitConfig` (`splitThreshold = 100e18`), so `planSplit` gives N = 5 with amounts `[90e18, 90e18, 90e18, 90e18, 90e18 + 3]` and leg 4 is the largest.
+Amounts are in wei. `D = DEFAULT_GAS_ESTIMATES`; overheads use the default overhead table, `overhead(5) = 20,359,500` (EU, `jurisdictionId = 0`, `legProofType = 0x01`). Unless stated, `totalAmount = 450e18 + 3`, default `SplitConfig` (`splitThreshold = 100e18`), so `planSplit` gives N = 5 with amounts `[90e18, 90e18, 90e18, 90e18, 90e18 + 3]` and leg 4 is the largest.
 
 ### Venue routing
 
@@ -450,19 +454,19 @@ R3  score=20, venuePreference=[shielded]
     -> throw: no qualifying venue                           (shipped: same)
 
 R4  score=60, venuePreference=[shielded, public], gasEstimates=D
-    maxGasUnits = 20,093,500 + 900,000 = 20,993,500 -> venueBudget = 900,000
+    maxGasUnits = 20,359,500 + 900,000 = 21,259,500 -> venueBudget = 900,000
     -> leg 4 shielded, legs 0-3 public; venue gas 400,000 + 4*65,000 = 660,000
-       total estimate 20,753,500
+       total estimate 21,019,500
     (shipped, assignVenues(legs, [shielded, public], {60, D}, 900_000n):
        legs 4 and 0 shielded, leg 1 public spend 865,000; leg 2 throws)
 
-R5  as R4 with maxGasUnits = 20,093,500 + 325,000 = 20,418,500
+R5  as R4 with maxGasUnits = 20,359,500 + 325,000 = 20,684,500
     -> all 5 public (5 * 65,000 = 325,000 fits exactly)
 
-R6  as R4 with maxGasUnits = 20,093,500 + 324,999 = 20,418,499
+R6  as R4 with maxGasUnits = 20,359,500 + 324,999 = 20,684,499
     -> throw: budget insufficient (5 * 65,000 > 324,999)
 
-R7  as R4 with maxGasUnits = 20,093,499 (below overhead)
+R7  as R4 with maxGasUnits = 20,359,499 (below overhead)
     -> throw: budget insufficient
 ```
 
@@ -502,14 +506,14 @@ leg 2 quote    267,499,999,999 -> cumulative 13,500,000,000 <= 13,500,000,000
 ```
 totalAmount = 100e18 (== splitThreshold) -> N = 1, one leg of 100e18
 -> caller does not call registerTrade (it would revert InvalidSubTradeCount(1))
--> gas estimate: 3,227,000 + venue gas
+-> gas estimate: 3,231,000 + venue gas
 ```
 
 ### Plan validation
 
 ```
 P1  jurisdictionId = 1 (US), legProofType = 0x01 -> throw: jurisdiction refuses 0x01
-P2  jurisdictionId = 1 (US), legProofType unset -> 0x09; overhead(5) = 3,196,000 + 5 * 3,609,500 = 21,243,500
+P2  jurisdictionId = 1 (US), legProofType unset -> 0x09; overhead(5) = 3,218,000 + 5 * 3,658,300 = 21,509,500
 P3  settlementRegistry = zero address, N = 5    -> throw: no registry
 P4  config.maxGasBudget = 1,000,000             -> throw: renamed to maxGasUnits
 ```
@@ -520,9 +524,9 @@ P4  config.maxGasBudget = 1,000,000             -> throw: renamed to maxGasUnits
 1. Alice: totalAmount = 450e18 + 3, score = 60, venuePreference = [shielded, stealth],
    maxGasUnits = 0, diffusionWindow = 600, diffusionWindow <= 601,200
 2. planSplit: N = 5, amounts as above
-3. assignVenues: all 5 shielded; gas estimate 20,093,500 + 5 * 400,000 = 22,093,500
+3. assignVenues: all 5 shielded; gas estimate 20,359,500 + 5 * 400,000 = 22,359,500
 4. scheduleDiffusion: slack = 552; lo = [0, 122, 244, 367, 489], hi = [110, 232, 355, 477, 599]
-5. registerTrade(tradeId, jurisdictionId, 5)
+5. tradeId = registerTrade(tradeRef, jurisdictionId, 5)
 6. For i = 0..4 at targetTimestamp_i: re-check score, budget, slippage, deviation;
    prove leg i; submitCompliance; settle on Aztec; recordSubSettlement(tradeId, i, proofHash)
 7. Prove and submit pattern proof (0x03) over computeSettlementRoot(tradeId)
@@ -535,7 +539,7 @@ P4  config.maxGasBudget = 1,000,000             -> throw: renamed to maxGasUnits
 ## Reference Implementation
 
 - [`execution-orchestrator.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/execution-orchestrator.ts), [`venue-router.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/venue-router.ts), [`diffusion-scheduler.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/diffusion-scheduler.ts), [`batch-prover.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/batch-prover.ts), [`tiers.ts`](https://github.com/xochi-fi/xochi-sdk/blob/81239c615403561facd0635879df9537abe60b24/packages/sdk/src/tiers.ts) in xochi-sdk `81239c6`.
-- Contracts used unmodified: [`SettlementRegistry.sol`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/src/SettlementRegistry.sol), [`ERC8262Oracle.sol`](https://github.com/xochi-fi/ERC-8262/blob/38dd577eed9208724498ba91898727393e72780b/src/ERC8262Oracle.sol) in ERC-8262 `38dd577`.
+- Contracts used unmodified: [`SettlementRegistry.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/src/SettlementRegistry.sol), [`ERC8262Oracle.sol`](https://github.com/xochi-fi/ERC-8262/blob/78eab2c7e217637aea9b8d54bc73d2efe60a3b48/src/ERC8262Oracle.sol) in ERC-8262 `78eab2c`.
 - Server gating: [`quote.ts`](https://github.com/xochi-fi/xochi/blob/d5ba3078ee8aa4a4f602fec6c3be3fe61f21f1f4/packages/worker-lib/src/handlers/intents/quote.ts), [`quote-settlement-options.ts`](https://github.com/xochi-fi/xochi/blob/d5ba3078ee8aa4a4f602fec6c3be3fe61f21f1f4/packages/worker-lib/src/handlers/intents/quote-settlement-options.ts), [`settlement-policy.ts`](https://github.com/xochi-fi/xochi/blob/d5ba3078ee8aa4a4f602fec6c3be3fe61f21f1f4/packages/worker-lib/src/settlement-policy.ts) in xochi `d5ba307`.
 
 Items marked Not yet implemented are open in xochi-sdk and xochi.
@@ -578,7 +582,7 @@ No listed venue qualifies (score 20, `venuePreference = [shielded]`), or the bud
 
 ### Venue unavailable mid-execution
 
-The assigned venue becomes unreachable at step 3.4 of leg k. The caller re-plans the remaining legs, leg k included, onto another listed venue (the registry does not know venues), or waits. Leg k's compliance attestation is already submitted; the proof is venue-agnostic, so the same `proofHash` stays valid for `recordSubSettlement` after settling on the new venue, until the attestation's `expiresAt` (`AttestationExpired`, contract-enforced). No re-proving is needed unless that attestation expires first, in which case leg k is re-proved and resubmitted under rule 4. Waiting is bounded by `createdAt + TRADE_TTL`; after that the caller takes the Abort path.
+The assigned venue becomes unreachable at step 3.4 of leg k. The caller re-plans the remaining legs, leg k included, onto another listed venue (the registry does not know venues), or waits. Leg k's compliance attestation is already submitted; the proof is venue-agnostic, so the same `proofHash` stays valid for `recordSubSettlement` after settling on the new venue, until the attestation's `expiresAt` (`AttestationExpired`, contract-enforced). No re-proving is needed unless that attestation expires first, in which case leg k is re-proved and resubmitted under rule 4. Waiting is bounded by `expiresAt`; after that the caller takes the Abort path.
 
 ### Stale or out-of-order proof
 
@@ -606,12 +610,13 @@ Rule 6 stops further legs once the cumulative shortfall would exceed `maxTotalDe
 
 ### Jurisdiction refuses the leg type, or signers are unavailable
 
-In US, SG and UAE only 0x09 legs are accepted (XIP-1 Oracle constraint 6). `planExecution` MUST throw for another `legProofType` (Not yet implemented); today leg 0 reverts in the Oracle. Each 0x09 leg needs at least 2 provider signatures over its payload within `MAX_PROOF_AGE` before submission, at every `targetTimestamp` of a window up to 601,200 s. If signers are unavailable, the leg waits; past `createdAt + TRADE_TTL` the caller takes the Abort path.
+In US, SG and UAE only 0x09 legs are accepted (XIP-1 Oracle constraint 6). `planExecution` MUST throw for another `legProofType` (Not yet implemented); today leg 0 reverts in the Oracle. Each 0x09 leg needs at least 2 provider signatures over its payload within `MAX_PROOF_AGE` before submission, at every `targetTimestamp` of a window up to 601,200 s. If signers are unavailable, the leg waits; past `expiresAt` the caller takes the Abort path.
 
 ## History
 
 - 2026-11-12: Merged as Draft (#2).
 - 2026-12-08: Resynced to shipped xochi-sdk, ERC-8262 and xochi on review; type Protocol -> Interface; retitled from "Adaptive Settlement Controls"; `discussions-to` fixed to #7; status stays Draft. PR #9.
+- 2026-12-14: Resynced to ERC-8262 `78eab2c`: `registerTrade(tradeRef, ...)`, 16-leg cap, governance-block rule 9 (XIP-1 L8 keeper duties), overhead table and test vectors re-measured at `78eab2c`. PR #10.
 
 ## Copyright
 
