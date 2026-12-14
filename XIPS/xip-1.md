@@ -541,7 +541,7 @@ The Oracle accepts only `result = true` PATTERN proofs (`ProofResultNegative`), 
 
 - **R1.** `registerTrade(tradeRef, jurisdictionId, subTradeCount)` MUST key the trade by `tradeId = keccak256(abi.encode(msg.sender, tradeRef))` (`computeTradeId`) and return it. A copied `tradeRef` registered by another address creates a different trade. Clients MUST pass `planSplit`'s random value as `tradeRef` and use the returned `tradeId`. Shipped (SDK: Not yet implemented).
 - **R2.** `subTradeCount` MUST be in `[2, MAX_SUB_TRADES]` (`InvalidSubTradeCount`). Shipped.
-- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or above `PATTERN_MAX_REPORTING_THRESHOLD` (O3), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade's threshold. Shipped.
+- **R3.** The registry MUST read `oracle.jurisdictionReportingThreshold(jurisdictionId)`, revert `UnsupportedJurisdiction` if it is unset, no longer registered (`isValidReportingThreshold`) or above `PATTERN_MAX_REPORTING_THRESHOLD` (O3), and copy it into `Settlement.reportingThreshold`. Later Oracle changes do not affect the trade's threshold (until L9.1 re-bases it). Shipped.
 - **R4.** It MUST revert `OpenTradeLimit` while the subject holds `MAX_OPEN_TRADES` open trades.
 - **R5.** It MUST revert `UnresolvedTrade` while the subject holds an unresolved trade. Detection is lazy: the registry compares `block.timestamp` with each open trade's `expiresAt` during the call. R4, R5 and G3 do not count a trade on which L7 cause 2 or 3 holds (L9).
 
@@ -594,7 +594,7 @@ These apply to `finalizeTrade` and to `abandonTrade` with a closing proof (#39) 
 
   Keeper duties. Wallets, SDK keepers and other keepers MUST call `markBlocked` whenever they observe a cause (`TradeUnprovable`, `unprovableCause != 0`) on an open trade, and again after every resume while a cause holds. After `expiresAt` they MUST seal, or the subject abandon, in the first block in which `canAbandon` is open. Integrators MUST account for these residuals:
 
-  1. A block that spans `expiresAt` unmarked gives no abandon, except under cause 1 or a completed rotation. Under L9 such a trade does not block its subject while the cause holds, but if the cause lifts after `createdAt + 90 days` no closing proof exists and the trade is flagged (L3).
+  1. A block that spans `expiresAt` unmarked gives no abandon, except under cause 1 or a completed rotation. Under L9 such a trade does not block its subject while the cause holds, but if the cause lifts after `expiresAt + RESOLUTION_GRACE` anyone can flag it in that block, and after `createdAt + 90 days` no closing proof exists, so it is flagged (L3).
   2. Before `expiresAt`, any resume breaks continuity, even one unrelated to the trade: a global `unpause` or `unpauseProofType(PATTERN)` at the Oracle or router, a new value in the registered-threshold set, a first PATTERN verifier. Unpausing another proof type does not. After `expiresAt`, a resume before the seal or abandon closes the abandon for good. Per-resume timestamps would remove this (deferred, #39).
   3. A completed rotation counts as permanent, though governance could re-register the old value; a trade sealed on it stays abandonable.
   4. Past the 14-day cap each mark gives the block exactly its day. A block re-marked after resumes at least every 24 hours from about day 13 to day 89 reaches the 90-day ceiling with less than a day and cannot be abandoned.
@@ -603,9 +603,9 @@ These apply to `finalizeTrade` and to `abandonTrade` with a closing proof (#39) 
 
 - **L9.** Target (Not yet implemented, #39), amending L7:
 
-  1. **Rotation re-base.** A trade's effective threshold is its copied `reportingThreshold` while that value is registered; otherwise the jurisdiction's current value, if it is non-zero, at most `PATTERN_MAX_REPORTING_THRESHOLD`, registered and different from the copied value (a completed rotation). Cause 2 holds only when no effective threshold exists. C4 compares `reporting_threshold` with the effective threshold, exposed as `effectiveReportingThreshold(tradeId)`. A completed rotation then keeps the trade recordable and closable with a proof, and no longer opens the proof-less abandon.
-  2. **Cause 1 needs a proof.** While neither cause 2 nor 3 holds, a revoked leg does not open `canAbandon`; `abandonTrade` applies the closing proof rules (L2, which exclude C7).
-  3. **No lockout.** R4, R5 and G3 MUST NOT count a trade on which cause 2 or 3 holds, and L3 MUST NOT flag it. Such a trade stays open, unflagged and harmless to its subject until the cause lifts or the abandon opens.
+  1. **Rotation re-base.** A trade's effective threshold is its copied `reportingThreshold` while that value is registered; otherwise the jurisdiction's current value, if it is non-zero, at most `PATTERN_MAX_REPORTING_THRESHOLD`, registered and different from the copied value (a completed rotation). Cause 2 holds only when no effective threshold exists. C4 compares `reporting_threshold` with the effective threshold read at the closing call, exposed as `effectiveReportingThreshold(tradeId)`; a re-point before that call means re-proving, and every value the subject can meet is one governance registered for the jurisdiction. A completed rotation then keeps the trade recordable and closable with a proof, and no longer opens the proof-less abandon.
+  2. **Cause 1 needs a proof.** A revoked leg never opens `canAbandon`. With cause 2 or 3 also holding, the proof-less abandon opens only as for that cause alone (L7 third bullet or a seal) and reports that cause. Otherwise `abandonTrade` applies the closing proof rules (L2, which exclude C7).
+  3. **No lockout.** R4, R5 and G3 MUST NOT count a trade on which cause 2 or 3 holds, and L3 MUST NOT flag it. `registerTrade` MUST revert while cause 3 holds (R3 already excludes cause 2), so R4 still bounds the open-trade table. Such a trade stays open, unflagged and harmless to its subject until the cause lifts or the abandon opens.
 
   Without 1 and 2 a subject who sees a queued threshold revocation (Timelock, 6 hours) or verifier-version revocation can register and pay legs before it executes and close without analysis (Governance blocks). Without 3 an unmarked governance block that spans the deadline blocks its subject forever.
 
@@ -779,7 +779,7 @@ Closing a trade with paid legs needs a proof whose window reaches back to `creat
 
 ### Why the threshold table lives in the Oracle
 
-The registry is immutable and ownerless, so a table inside it could change only by redeploying. The Oracle already governs verifiers, configs and the registered-threshold set under roles behind the Timelock, and the registry already depends on that governance, so a per-jurisdiction mapping there adds no new trust. Copying the value at registration keeps a trade's rules fixed for its life. A threshold compiled into the circuit, as in the leg chain prototype, would need a verifier upgrade for every change.
+The registry is immutable and ownerless, so a table inside it could change only by redeploying. The Oracle already governs verifiers, configs and the registered-threshold set under roles behind the Timelock, and the registry already depends on that governance, so a per-jurisdiction mapping there adds no new trust. Copying the value at registration keeps a trade's rules fixed for its life (until a completed rotation re-bases it, L9.1). A threshold compiled into the circuit, as in the leg chain prototype, would need a verifier upgrade for every change.
 
 ### Why a per-trade hash chain (v2)
 
@@ -1000,7 +1000,7 @@ Every guardian or registrar action that blocks PATTERN proofs or revokes the cop
 
 Queued revocations can be gamed (shipped). Timelock queues are public, and `revokeReportingThreshold` waits 6 hours. A subject who sees a revocation of jurisdiction j's value queued, with j re-pointed to another value, can register a split on j, pay every leg before it executes, and then abandon without a proof at once (completed rotation). A queued verifier-version revocation does the same for cause 1 on legs that version minted. Under v1 this gains nothing, as the proof is self-attested; under v2 it avoids `aggregate_reportable`. L9 closes both. Until it ships, governance:
 
-- SHOULD rotate by re-pointing the jurisdiction first (`registerReportingThreshold` with the new value leaves the old one registered), and SHOULD revoke the old value only once every trade that copied it is closed or lapsed with no leg (Definitions), at the earliest after the last such trade's `expiresAt`;
+- SHOULD rotate by re-pointing the jurisdiction first (`registerReportingThreshold` with the new value leaves the old one registered), and SHOULD revoke the old value only once every trade that copied it is closed or lapsed (Definitions), at the earliest after the last such trade's `expiresAt`;
 - SHOULD NOT leave a jurisdiction without a registered value, and SHOULD keep pauses that affect PATTERN short;
 - SHOULD revoke a verifier version only for a soundness break.
 
